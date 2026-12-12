@@ -679,9 +679,9 @@ pub fn parse_filename_datetime(filename: &str) -> Option<WallClock> {
             if !(1980..=2100).contains(&year) {
                 continue;
             }
-            // Scan forward up to 8 bytes for a time triplet `HH[-_.:]MM[-_.:]SS`
-            let search_end = (i + 18).min(n);
-            for j in (i + 10)..search_end.saturating_sub(7) {
+            // Scan forward up to 8 separator bytes (e.g. " at ", " à ", "_") for `HH[-_.:]MM[-_.:]SS`
+            let search_end = (i + 26).min(n);
+            for j in (i + 10)..=search_end.saturating_sub(8) {
                 if bytes[j..j + 2].iter().all(u8::is_ascii_digit)
                     && matches!(bytes[j + 2], b'-' | b'_' | b'.' | b':')
                     && bytes[j + 3..j + 5].iter().all(u8::is_ascii_digit)
