@@ -1682,18 +1682,35 @@ impl PhotoResizerApp {
         let active_sort_col = self.sort_column;
         let active_sort_asc = self.sort_asc;
 
-        TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(30.0))
-            .column(Column::exact(52.0))
-            .column(Column::initial(200.0).at_least(80.0).resizable(true).clip(true))
-            .column(Column::initial(340.0).at_least(120.0).resizable(true).clip(true))
-            .column(Column::initial(82.0).at_least(55.0).resizable(true))
-            .column(Column::initial(70.0).at_least(48.0).resizable(true))
-            .column(Column::remainder().at_least(90.0))
-            .header(28.0, |mut header| {
+        // Auto-size "Chemin final" to the longest target path while expanding to fill available width.
+        let max_target_chars = self
+            .preview_rows
+            .iter()
+            .map(|r| r.resolved_target_path.to_string_lossy().chars().count())
+            .max()
+            .unwrap_or(40);
+        let auto_target_width = ((max_target_chars as f32) * 7.6 + 28.0).clamp(360.0, 1100.0);
+
+        egui::ScrollArea::horizontal()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::exact(30.0))
+                    .column(Column::exact(52.0))
+                    .column(Column::initial(200.0).at_least(80.0).resizable(true).clip(true))
+                    .column(
+                        Column::remainder()
+                            .at_least(auto_target_width)
+                            .resizable(true)
+                            .clip(true),
+                    )
+                    .column(Column::initial(82.0).at_least(55.0).resizable(true))
+                    .column(Column::initial(70.0).at_least(48.0).resizable(true))
+                    .column(Column::initial(105.0).at_least(85.0).resizable(true))
+                    .header(28.0, |mut header| {
                 header.col(|ui| {
                     ui.label(RichText::new("✓").strong());
                 });
@@ -1841,6 +1858,7 @@ impl PhotoResizerApp {
                         pill_badge(ui, &self.translator.t(status_key), st_bg, Color32::WHITE);
                     });
                 });
+            });
             });
 
         for (id, val) in toggle_queue {
