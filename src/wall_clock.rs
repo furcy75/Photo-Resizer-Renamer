@@ -110,10 +110,10 @@ impl WallClock {
         )
     }
 
-    /// Formats as `YYYY-MM-DD_HH-MM-SS` (readable format).
+    /// Formats as `YYYY_MM_DD_HH_MM_SS` (readable format using underscores only).
     pub fn format_readable(self) -> String {
         format!(
-            "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+            "{:04}_{:02}_{:02}_{:02}_{:02}_{:02}",
             self.year(),
             self.month(),
             self.day(),
@@ -147,6 +147,7 @@ pub enum DateSource {
     QuickTimeCreationDate,
     Mp4MvhdUtc,
     Mp4MvhdLocal,
+    Filename,
     Mtime,
     None,
 }
@@ -157,10 +158,23 @@ impl DateSource {
             Self::ExifDateTimeOriginal | Self::ExifDateTimeDigitized => "EXIF",
             Self::QuickTimeCreationDate => "QuickTime",
             Self::Mp4MvhdUtc | Self::Mp4MvhdLocal => "mvhd",
+            Self::Filename => "Nom",
             Self::Mtime => "mtime",
             Self::None => "—",
         }
     }
+}
+
+/// Controls which date source is preferred when building target filenames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DateSourcePreference {
+    /// Automatic priority: EXIF / QuickTime / MP4 mvhd, then filesystem mtime.
+    #[default]
+    Auto,
+    /// Always use the file's filesystem modification date (`mtime`).
+    FileMtime,
+    /// Prefer a date parsed from the original filename (falls back to `mtime`).
+    FilenameDate,
 }
 
 /// Explains how the offset applied to a UTC timestamp (or recorded as a hint) was obtained.
@@ -207,6 +221,8 @@ impl TravelTimeZone {
 /// Configuration controlling how timestamps are resolved in memory for a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeResolutionConfig {
+    /// Preferred date source (`Auto`, `FileMtime`, or `FilenameDate`).
+    pub date_source_pref: DateSourcePreference,
     /// Fallback timezone when no proximity anchor exists (and always for `mtime`).
     pub travel_tz: TravelTimeZone,
     /// When `true`, MP4/MOV `mvhd.creation_time` is treated as already written in local wall-clock
@@ -224,6 +240,7 @@ pub struct TimeResolutionConfig {
 impl Default for TimeResolutionConfig {
     fn default() -> Self {
         Self {
+            date_source_pref: DateSourcePreference::Auto,
             travel_tz: TravelTimeZone::Utc,
             mvhd_is_already_local: false,
             photo_no_offset_shift_hours: 0,
@@ -252,6 +269,8 @@ pub struct RawMediaTimestamp {
     pub quicktime_offset_hint: Option<Offset>,
     /// MP4/MOV `mvhd.creation_time` stored as UTC timestamp.
     pub mvhd_utc: Option<Timestamp>,
+    /// Date/time extracted directly from the original filename (if present).
+    pub filename_wall_clock: Option<WallClock>,
     /// Filesystem modification time (`mtime`) as UTC timestamp.
     pub mtime_utc: Option<Timestamp>,
 }
@@ -330,6 +349,64 @@ fn resolve_single(
     proximity_window_secs: u64,
     config: &TimeResolutionConfig,
 ) -> ResolvedTime {
+    let manual_shift = match item.media_kind {
+        MediaKind::Image => config.photo_no_offset_shift_hours,
+        MediaKind::Video => config.video_shift_hours,
+    };
+
+    // Explicit preference: force filesystem modification date (`mtime`)
+    if config.date_source_pref == DateSourcePreference::FileMtime {
+        if let Some(mtime_utc) = item.mtime_utc {
+            let zoned = mtime_utc.to_zoned(travel_tz.clone());
+            let wc = WallClock::from_datetime(zoned.datetime());
+            return ResolvedTime {
+                wall_clock: Some(wc.shift_hours(manual_shift)),
+                source: DateSource::Mtime,
+                applied_offset: Some(zoned.offset()),
+                offset_source: OffsetSource::TravelTimeZone,
+                manual_shift_hours: manual_shift,
+            };
+        }
+        return ResolvedTime {
+            wall_clock: None,
+            source: DateSource::None,
+            applied_offset: None,
+            offset_source: OffsetSource::None,
+            manual_shift_hours: 0,
+        };
+    }
+
+    // Explicit preference: extract date from the original filename (fallback to `mtime`)
+    if config.date_source_pref == DateSourcePreference::FilenameDate {
+        if let Some(wc) = item.filename_wall_clock {
+            return ResolvedTime {
+                wall_clock: Some(wc.shift_hours(manual_shift)),
+                source: DateSource::Filename,
+                applied_offset: None,
+                offset_source: OffsetSource::None,
+                manual_shift_hours: manual_shift,
+            };
+        }
+        if let Some(mtime_utc) = item.mtime_utc {
+            let zoned = mtime_utc.to_zoned(travel_tz.clone());
+            let wc = WallClock::from_datetime(zoned.datetime());
+            return ResolvedTime {
+                wall_clock: Some(wc.shift_hours(manual_shift)),
+                source: DateSource::Mtime,
+                applied_offset: Some(zoned.offset()),
+                offset_source: OffsetSource::TravelTimeZone,
+                manual_shift_hours: manual_shift,
+            };
+        }
+        return ResolvedTime {
+            wall_clock: None,
+            source: DateSource::None,
+            applied_offset: None,
+            offset_source: OffsetSource::None,
+            manual_shift_hours: 0,
+        };
+    }
+
     // 1. Photo EXIF (DateTimeOriginal, then DateTimeDigitized) — read as-is, never reconverted.
     if let Some(wc) = item.exif_datetime {
         let source = if item.exif_is_digitized {
@@ -580,6 +657,84 @@ pub fn parse_quicktime_creation_date(raw: &str) -> Option<(WallClock, Option<Off
     Some((wc, offset))
 }
 
+/// Extracts a civil `WallClock` from common camera/phone/messenger filenames such as:
+/// - `IMG_20260714_184205.jpg`, `PXL_20260714_184205123.jpg`
+/// - `2026-07-14_18-42-05.jpg`, `2026_07_14_18_42_05.jpg`
+/// - `WhatsApp Image 2026-07-14 at 18.42.05.jpeg`
+pub fn parse_filename_datetime(filename: &str) -> Option<WallClock> {
+    let bytes = filename.as_bytes();
+    let n = bytes.len();
+
+    // 1. Look for separated date `YYYY[-_.]MM[-_.]DD` optionally followed by time `HH[-_.:]MM[-_.:]SS`
+    for i in 0..n.saturating_sub(9) {
+        if bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && matches!(bytes[i + 4], b'-' | b'_' | b'.')
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7] == bytes[i + 4]
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+        {
+            let year: i16 = filename[i..i + 4].parse().ok()?;
+            let month: i8 = filename[i + 5..i + 7].parse().ok()?;
+            let day: i8 = filename[i + 8..i + 10].parse().ok()?;
+            if !(1980..=2100).contains(&year) {
+                continue;
+            }
+            // Scan forward up to 8 bytes for a time triplet `HH[-_.:]MM[-_.:]SS`
+            let search_end = (i + 18).min(n);
+            for j in (i + 10)..search_end.saturating_sub(7) {
+                if bytes[j..j + 2].iter().all(u8::is_ascii_digit)
+                    && matches!(bytes[j + 2], b'-' | b'_' | b'.' | b':')
+                    && bytes[j + 3..j + 5].iter().all(u8::is_ascii_digit)
+                    && bytes[j + 5] == bytes[j + 2]
+                    && bytes[j + 6..j + 8].iter().all(u8::is_ascii_digit)
+                {
+                    let hour: i8 = filename[j..j + 2].parse().ok()?;
+                    let min: i8 = filename[j + 3..j + 5].parse().ok()?;
+                    let sec: i8 = filename[j + 6..j + 8].parse().ok()?;
+                    if let Ok(wc) = WallClock::new(year, month, day, hour, min, sec) {
+                        return Some(wc);
+                    }
+                }
+            }
+            if let Ok(wc) = WallClock::new(year, month, day, 0, 0, 0) {
+                return Some(wc);
+            }
+        }
+    }
+
+    // 2. Look for compact `YYYYMMDD` optionally followed by `[_-]?HHMMSS`
+    for i in 0..n.saturating_sub(7) {
+        if bytes[i..i + 8].iter().all(u8::is_ascii_digit) {
+            let year: i16 = filename[i..i + 4].parse().ok()?;
+            let month: i8 = filename[i + 4..i + 6].parse().ok()?;
+            let day: i8 = filename[i + 6..i + 8].parse().ok()?;
+            if !(1980..=2100).contains(&year) {
+                continue;
+            }
+            let after = i + 8;
+            let time_start = if after < n && matches!(bytes[after], b'_' | b'-' | b' ') {
+                after + 1
+            } else {
+                after
+            };
+            if time_start + 6 <= n && bytes[time_start..time_start + 6].iter().all(u8::is_ascii_digit)
+            {
+                let hour: i8 = filename[time_start..time_start + 2].parse().ok()?;
+                let min: i8 = filename[time_start + 2..time_start + 4].parse().ok()?;
+                let sec: i8 = filename[time_start + 4..time_start + 6].parse().ok()?;
+                if let Ok(wc) = WallClock::new(year, month, day, hour, min, sec) {
+                    return Some(wc);
+                }
+            }
+            if let Ok(wc) = WallClock::new(year, month, day, 0, 0, 0) {
+                return Some(wc);
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +759,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: None,
+            filename_wall_clock: None,
             mtime_utc: Some(utc("2026-07-14T09:42:05Z")),
         };
 
@@ -616,6 +772,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: Some(utc("2026-07-14T09:42:12Z")),
+            filename_wall_clock: None,
             mtime_utc: Some(utc("2026-07-14T09:42:12Z")),
         };
 
@@ -656,6 +813,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: None,
+            filename_wall_clock: None,
             mtime_utc: None,
         };
         // Video in Paris 10 minutes later: 08:10:00Z -> must become 10:10:00 (+02:00)
@@ -667,6 +825,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: Some(utc("2026-07-12T08:10:00Z")),
+            filename_wall_clock: None,
             mtime_utc: None,
         };
 
@@ -679,6 +838,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: None,
+            filename_wall_clock: None,
             mtime_utc: None,
         };
         // Video in Tokyo 30 minutes later: 09:30:00Z -> must become 18:30:00 (+09:00)
@@ -690,6 +850,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: Some(utc("2026-07-14T09:30:00Z")),
+            filename_wall_clock: None,
             mtime_utc: None,
         };
 
@@ -726,6 +887,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: None,
+            filename_wall_clock: None,
             mtime_utc: Some(utc("2026-07-14T10:00:00Z")),
         };
 
@@ -759,6 +921,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: None,
+            filename_wall_clock: None,
             mtime_utc: None,
         };
         let dslr_left_on_paris_time = RawMediaTimestamp {
@@ -769,6 +932,7 @@ mod tests {
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
             mvhd_utc: None,
+            filename_wall_clock: None,
             mtime_utc: None,
         };
 
@@ -784,6 +948,20 @@ mod tests {
         assert_eq!(
             resolved[1].wall_clock,
             Some(WallClock::new(2026, 7, 14, 18, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn readable_uses_underscores_and_filename_parser_works() {
+        let wc = WallClock::new(2026, 7, 14, 18, 42, 5).unwrap();
+        assert_eq!(wc.format_readable(), "2026_07_14_18_42_05");
+        assert_eq!(
+            parse_filename_datetime("WhatsApp Image 2026-07-14 at 18.42.05.jpeg"),
+            Some(wc)
+        );
+        assert_eq!(
+            parse_filename_datetime("PXL_20260714_184205123.jpg"),
+            Some(wc)
         );
     }
 }

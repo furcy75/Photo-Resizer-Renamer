@@ -1,33 +1,28 @@
 app-title = Photo Resizer & Renamer
 mode-portable = Portable
-mode-standard = Standard
 
 btn-add-files = Ajouter fichiers
 btn-add-folder = Ajouter dossier
 btn-clear = Vider
 btn-sponsor = Soutenir
 btn-check-updates = Mises à jour
-btn-install-update = Mettre à jour maintenant
 btn-open-release = Ouvrir la release
-btn-run-dry = Simuler
-btn-run-apply = Lancer le traitement
+btn-run-dry = Valider la simulation
+btn-run-apply = Valider et lancer
 btn-cancel = Annuler
 btn-choose-output = Dossier de sortie…
 
-section-global-preset = Préréglage rapide
-global-sort = Tri dossier
-global-web = Web (1920px WebP)
-global-share = Partage (1600px JPEG)
-global-custom = Personnalisé
-
 section-presets = Renommage
-label-enable-rename = Renommer les fichiers
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
 preset-compact = YYYYMMDD_HHMMSS
-preset-readable = YYYY-MM-DD_HH-MM-SS
+preset-readable = YYYY_MM_DD_HH_MM_SS
+
+label-date-source = Source de date
+date-source-auto = Automatique (EXIF / vidéo)
+date-source-file = Date du fichier (mtime)
+date-source-filename = Date depuis le nom du fichier
 
 section-resize = Redimensionnement & Compression
-resize-none = Aucun redimensionnement
 resize-max-side = Côté max (px)
 resize-percentage = Pourcentage (%)
 resize-fit-box = Boîte L × H (px)
@@ -49,7 +44,7 @@ label-photo-shift = Décalage photos sans offset (± h)
 label-video-shift = Décalage vidéos (± h)
 
 label-dry-run = Mode simulation (zéro écriture)
-label-auto-check-updates = Vérifier les mises à jour au démarrage
+label-auto-check-updates = Vérifier automatiquement une nouvelle version
 
 filter-all = Tout cocher
 filter-none = Tout décocher
@@ -75,9 +70,7 @@ status-excluded = Exclu
 
 update-checking = Vérification sur GitHub Releases…
 update-up-to-date = À jour (v{ $version }).
-update-available = Version v{ $version } disponible (actuelle : v{ $current }).
-update-downloading = Téléchargement et contrôle SHA-256…
-update-ready = Mise à jour vérifiée (SHA-256 OK). Redémarrage requis.
+update-available = Nouvelle version v{ $version } disponible (actuelle : v{ $current }).
 update-error = Échec : { $error }
 
 summary-counts = { $selected }/{ $total } sélectionnés · { $renames } à traiter · { $collisions } collisions · { $unchanged } inchangés

@@ -1,10 +1,11 @@
 //! Modern `eframe` / `egui` desktop UI with:
 //! - Custom vector icons and painted country flags for all 5 languages
 //! - Full-width pinned top navigation bar (fullscreen-safe)
-//! - Complete renaming + image resizing/compression controls & presets
-//! - Per-file include/exclude checkboxes + quick-exclude buttons
-//! - Collapsible manual time/timezone editing (hidden by default)
-//! - Sponsor button and SHA-256 verified GitHub Releases updater
+//! - Green/gray active toggles at top of sidebar for Renaming & Resize/Compression
+//! - Underscore-only naming + file-date (`mtime`) / filename-date options
+//! - Manual time/timezone editing integrated inside the Renaming card
+//! - Dry-run simulation toggle with validation button right underneath
+//! - Sponsor button and check-only GitHub Releases update notifier
 
 pub mod icons;
 
@@ -20,8 +21,8 @@ use walkdir::WalkDir;
 use crate::config::StoragePaths;
 use crate::i18n::{Language, Translator};
 use crate::media::pipeline::{
-    BatchExecutionReport, BatchItemPlan, GlobalPreset, ImageProcessConfig, OutputFormat,
-    ResizeMode, execute_batch,
+    BatchExecutionReport, BatchItemPlan, ImageProcessConfig, OutputFormat, ResizeMode,
+    execute_batch,
 };
 use crate::media::{ClassifiedMedia, classify_extension};
 use crate::metadata::read_metadata;
@@ -31,10 +32,13 @@ use crate::rename_preview::{
 };
 use crate::ui::icons::{IconKind, icon_button, paint_flag, paint_icon, pill_badge};
 use crate::updater::{
-    CURRENT_VERSION, DistributionKind, RELEASES_PAGE_URL, ReleaseInfo, SPONSOR_URL,
-    UpdateCheckOutcome, UpdateState, check_latest_release, download_and_verify_update,
+    CURRENT_VERSION, DistributionKind, RELEASES_PAGE_URL, SPONSOR_URL, UpdateCheckOutcome,
+    UpdateState, check_latest_release,
 };
-use crate::wall_clock::{DateSource, MediaKind, TimeResolutionConfig, TravelTimeZone, format_offset};
+use crate::wall_clock::{
+    DateSource, DateSourcePreference, MediaKind, TimeResolutionConfig, TravelTimeZone,
+    format_offset,
+};
 
 const TRAVEL_TZ_CHOICES: [&str; 8] = [
     "UTC",
@@ -47,9 +51,11 @@ const TRAVEL_TZ_CHOICES: [&str; 8] = [
     "Asia/Bangkok",
 ];
 
+const COLOR_ACTIVE_GREEN: Color32 = Color32::from_rgb(16, 185, 129);
+const COLOR_INACTIVE_GRAY: Color32 = Color32::from_rgb(100, 116, 139);
+
 enum UpdateEvent {
     CheckFinished(Result<UpdateCheckOutcome, String>),
-    DownloadFinished(Result<PathBuf, String>),
 }
 
 struct LoadedItem {
@@ -71,21 +77,25 @@ pub struct PhotoResizerApp {
     pub translator: Translator,
     pub dark_mode: bool,
 
-    // Workflow settings
-    pub global_preset: GlobalPreset,
+    // Top-level feature toggles (green when active, gray when disabled)
     pub enable_rename: bool,
-    pub rename_preset: RenamePreset,
-    pub image_config: ImageProcessConfig,
-    pub in_place: bool,
-    pub output_dir: Option<PathBuf>,
+    pub enable_resize: bool,
 
-    // Manual time editing (hidden unless user opts in)
+    // Renaming & time settings
+    pub rename_preset: RenamePreset,
     pub manual_time_edit: bool,
     pub time_config: TimeResolutionConfig,
     pub travel_tz_choice: String,
 
-    // Execution & update options
+    // Resize & compression settings
+    pub image_config: ImageProcessConfig,
+
+    // Destination & execution
+    pub in_place: bool,
+    pub output_dir: Option<PathBuf>,
     pub dry_run: bool,
+
+    // Check-only update notification
     pub auto_check_updates: bool,
     pub update_state: UpdateState,
     update_rx: Option<Receiver<UpdateEvent>>,
@@ -109,24 +119,27 @@ impl PhotoResizerApp {
 
         let dist = DistributionKind::detect(storage.portable);
         let lang = Language::detect_os();
-        let (image_config, rename_preset) =
-            ImageProcessConfig::apply_global_preset(GlobalPreset::SortFolder);
+        let image_config = ImageProcessConfig {
+            resize_mode: ResizeMode::MaxSide,
+            max_side_px: 1920,
+            ..ImageProcessConfig::default()
+        };
 
         Self {
             storage,
             dist,
             translator: Translator::new(lang),
             dark_mode,
-            global_preset: GlobalPreset::SortFolder,
             enable_rename: true,
-            rename_preset,
-            image_config,
-            in_place: true,
-            output_dir: None,
+            enable_resize: false,
+            rename_preset: RenamePreset::CameraImg,
             manual_time_edit: false,
             time_config: TimeResolutionConfig::default(),
             travel_tz_choice: "UTC".to_string(),
-            dry_run: false,
+            image_config,
+            in_place: true,
+            output_dir: None,
+            dry_run: true,
             auto_check_updates: false,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -140,22 +153,21 @@ impl PhotoResizerApp {
         }
     }
 
-    fn apply_global_preset(&mut self, preset: GlobalPreset) {
-        self.global_preset = preset;
-        if preset != GlobalPreset::Custom {
-            let (img_cfg, ren_preset) = ImageProcessConfig::apply_global_preset(preset);
-            self.image_config = img_cfg;
-            self.rename_preset = ren_preset;
-            self.enable_rename = true;
-            self.preview_dirty = true;
+    fn effective_image_config(&self) -> ImageProcessConfig {
+        if self.enable_resize {
+            self.image_config.clone()
+        } else {
+            ImageProcessConfig {
+                resize_mode: ResizeMode::None,
+                output_format: OutputFormat::Original,
+                preserve_mtime: self.image_config.preserve_mtime,
+                ..ImageProcessConfig::default()
+            }
         }
     }
 
     fn start_update_check(&mut self) {
-        if matches!(
-            self.update_state,
-            UpdateState::Checking | UpdateState::Downloading
-        ) {
+        if matches!(self.update_state, UpdateState::Checking) {
             return;
         }
         self.update_state = UpdateState::Checking;
@@ -166,21 +178,6 @@ impl PhotoResizerApp {
         std::thread::spawn(move || {
             let res = check_latest_release(dist).map_err(|e| e.to_string());
             let _ = tx.send(UpdateEvent::CheckFinished(res));
-        });
-    }
-
-    fn start_update_download(&mut self, release: ReleaseInfo) {
-        if matches!(self.update_state, UpdateState::Downloading) {
-            return;
-        }
-        self.update_state = UpdateState::Downloading;
-        let dist = self.dist;
-        let (tx, rx) = mpsc::channel();
-        self.update_rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let res = download_and_verify_update(&release, dist).map_err(|e| e.to_string());
-            let _ = tx.send(UpdateEvent::DownloadFinished(res));
         });
     }
 
@@ -198,14 +195,6 @@ impl PhotoResizerApp {
                         self.update_state = UpdateState::Available { release };
                     }
                     UpdateEvent::CheckFinished(Err(err)) => {
-                        self.update_state = UpdateState::Error(err);
-                    }
-                    UpdateEvent::DownloadFinished(Ok(path)) => {
-                        self.update_state = UpdateState::ReadyToRestart {
-                            downloaded_path: path,
-                        };
-                    }
-                    UpdateEvent::DownloadFinished(Err(err)) => {
                         self.update_state = UpdateState::Error(err);
                     }
                 }
@@ -246,7 +235,6 @@ impl PhotoResizerApp {
                 self.running_batch = None;
 
                 if !is_err && !report.cancelled && self.in_place {
-                    // Refresh list after successful in-place run so user doesn't re-run stale paths
                     self.items.clear();
                     self.seen_canonical.clear();
                     self.preview_rows.clear();
@@ -321,17 +309,20 @@ impl PhotoResizerApp {
             return;
         }
 
+        let eff_img = self.effective_image_config();
         let effective_time_cfg = if self.manual_time_edit {
             self.time_config.clone()
         } else {
-            TimeResolutionConfig::default()
+            TimeResolutionConfig {
+                date_source_pref: self.time_config.date_source_pref,
+                ..TimeResolutionConfig::default()
+            }
         };
 
         let mut prepared_inputs: Vec<PreviewInput> = Vec::with_capacity(self.items.len());
         for item in &self.items {
             let mut inp = item.input.clone();
 
-            // Target directory: separate output folder or in-place
             if !self.in_place {
                 if let Some(out_dir) = &self.output_dir {
                     inp.target_dir = out_dir.clone();
@@ -344,9 +335,8 @@ impl PhotoResizerApp {
                     .unwrap_or_else(|| PathBuf::from("."));
             }
 
-            // Target extension: apply output format override for images only (never videos)
             if inp.raw_timestamp.media_kind == MediaKind::Image {
-                if let Some(ext_override) = self.image_config.output_format.extension_override() {
+                if let Some(ext_override) = eff_img.output_format.extension_override() {
                     inp.output_extension = ext_override.to_string();
                 }
             }
@@ -357,7 +347,6 @@ impl PhotoResizerApp {
         let mut rows =
             build_rename_preview(&prepared_inputs, self.rename_preset, &effective_time_cfg);
 
-        // If user disabled renaming (resize-only mode), keep original file stem with target extension
         if !self.enable_rename {
             for row in &mut rows {
                 if matches!(row.status, PreviewStatus::Skipped(_)) {
@@ -369,7 +358,7 @@ impl PhotoResizerApp {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| row.original_name.clone());
                 let ext = if row.media_kind == MediaKind::Image {
-                    self.image_config
+                    eff_img
                         .output_format
                         .extension_override()
                         .map(str::to_string)
@@ -395,13 +384,13 @@ impl PhotoResizerApp {
                 row.base_target_name = target_name.clone();
                 row.resolved_target_name = target_name.clone();
                 row.resolved_target_path = row.target_dir.join(&target_name);
-                row.status = if row.source_path == row.resolved_target_path
-                    && !self.image_config.is_transform_active()
-                {
-                    PreviewStatus::Unchanged
-                } else {
-                    PreviewStatus::Rename
-                };
+                row.status =
+                    if row.source_path == row.resolved_target_path && !eff_img.is_transform_active()
+                    {
+                        PreviewStatus::Unchanged
+                    } else {
+                        PreviewStatus::Rename
+                    };
             }
         }
 
@@ -483,6 +472,14 @@ impl PhotoResizerApp {
         }
         self.refresh_preview_if_needed();
 
+        if !self.enable_rename && !self.enable_resize {
+            self.last_action_message = Some((
+                "Activez « Renommage » ou « Redimensionnement & Compression ».".to_string(),
+                true,
+            ));
+            return;
+        }
+
         if !self.in_place && self.output_dir.is_none() {
             self.last_action_message = Some((
                 "Choisissez un dossier de sortie ou passez en mode « Sur place ».".to_string(),
@@ -510,15 +507,18 @@ impl PhotoResizerApp {
             .collect();
 
         if plans.is_empty() {
-            self.last_action_message = Some(("Aucun fichier sélectionné à traiter.".to_string(), true));
+            self.last_action_message =
+                Some(("Aucun fichier sélectionné à traiter.".to_string(), true));
             return;
         }
+
+        let eff_img = self.effective_image_config();
 
         if self.dry_run {
             let rows: Vec<PreviewRow> = plans.iter().map(|p| p.row.clone()).collect();
             let steps = plan_atomic_renames(&rows);
-            let resize_note = if self.image_config.is_transform_active() {
-                " + redimensionnement/conversion image"
+            let resize_note = if eff_img.is_transform_active() {
+                " + redimensionnement/compression image"
             } else {
                 ""
             };
@@ -538,13 +538,12 @@ impl PhotoResizerApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
-        let img_cfg = self.image_config.clone();
         let in_place = self.in_place;
         let done_bg = Arc::clone(&done);
         let cancel_bg = Arc::clone(&cancel);
 
         std::thread::spawn(move || {
-            let report = execute_batch(&plans, &img_cfg, in_place, done_bg, cancel_bg);
+            let report = execute_batch(&plans, &eff_img, in_place, done_bg, cancel_bg);
             let _ = tx.send(report);
         });
 
@@ -560,12 +559,7 @@ impl PhotoResizerApp {
 impl eframe::App for PhotoResizerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_tasks();
-        if self.running_batch.is_some()
-            || matches!(
-                self.update_state,
-                UpdateState::Checking | UpdateState::Downloading
-            )
-        {
+        if self.running_batch.is_some() || matches!(self.update_state, UpdateState::Checking) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
@@ -604,7 +598,7 @@ impl eframe::App for PhotoResizerApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Left: crisp painted app icon + title + mode badge
+                    // Left: crisp painted app icon + title (no "Standard" badge; only "Portable" if active)
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                     paint_icon(ui.painter(), icon_rect, IconKind::AppCamera, Color32::WHITE);
                     ui.add_space(4.0);
@@ -613,25 +607,19 @@ impl eframe::App for PhotoResizerApp {
                             .size(16.5)
                             .strong(),
                     );
-                    ui.add_space(4.0);
-                    let (mode_key, mode_bg, mode_fg) = if self.storage.portable {
-                        (
-                            "mode-portable",
+                    if self.storage.portable {
+                        ui.add_space(4.0);
+                        pill_badge(
+                            ui,
+                            &self.translator.t("mode-portable"),
                             Color32::from_rgb(22, 101, 52),
                             Color32::from_rgb(220, 252, 231),
-                        )
-                    } else {
-                        (
-                            "mode-standard",
-                            Color32::from_rgb(51, 65, 85),
-                            Color32::from_rgb(226, 232, 240),
-                        )
-                    };
-                    pill_badge(ui, &self.translator.t(mode_key), mode_bg, mode_fg);
+                        );
+                    }
 
-                    // Right-aligned navigation controls pinned to right edge (never wraps to middle!)
+                    // Right-aligned navigation controls
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // ♥ Sponsor button (vibrant rose with painted vector heart)
+                        // ♥ Sponsor button
                         if icon_button(
                             ui,
                             IconKind::Heart,
@@ -646,11 +634,8 @@ impl eframe::App for PhotoResizerApp {
                             let _ = open::that(SPONSOR_URL);
                         }
 
-                        // Updates button (vibrant blue)
-                        let checking = matches!(
-                            self.update_state,
-                            UpdateState::Checking | UpdateState::Downloading
-                        );
+                        // Check-only Updates button
+                        let checking = matches!(self.update_state, UpdateState::Checking);
                         if icon_button(
                             ui,
                             IconKind::Refresh,
@@ -693,12 +678,12 @@ impl eframe::App for PhotoResizerApp {
                 self.render_update_banner(ui);
             });
 
-        // ── LEFT SIDEBAR (bounded width so it never expands into the middle in fullscreen) ──
+        // ── LEFT SIDEBAR ──
         egui::SidePanel::left("controls_sidebar")
             .resizable(true)
-            .default_width(310.0)
-            .min_width(280.0)
-            .max_width(370.0)
+            .default_width(320.0)
+            .min_width(290.0)
+            .max_width(380.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -789,7 +774,6 @@ impl PhotoResizerApp {
         let current = self.translator.language();
         let popup_id = ui.make_persistent_id("lang_flag_popup");
 
-        // Button displaying painted flag + language name
         let font_id = egui::TextStyle::Button.resolve(ui.style());
         let text_color = ui.visuals().text_color();
         let galley = ui.painter().layout_no_wrap(
@@ -879,63 +863,61 @@ impl PhotoResizerApp {
             ui.add_space(6.0);
         };
 
-        // 1. Quick Global Presets
-        card(ui, &mut |ui| {
-            ui.label(RichText::new(self.translator.t("section-global-preset")).strong());
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for (preset, key) in [
-                    (GlobalPreset::SortFolder, "global-sort"),
-                    (GlobalPreset::Web, "global-web"),
-                    (GlobalPreset::Share, "global-share"),
-                ] {
-                    let active = self.global_preset == preset;
-                    let fill = if active {
-                        Color32::from_rgb(37, 99, 235)
-                    } else {
-                        ui.visuals().widgets.inactive.bg_fill
-                    };
-                    let fg = if active {
-                        Color32::WHITE
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(self.translator.t(key)).color(fg))
-                                .fill(fill)
-                                .corner_radius(CornerRadius::same(6)),
-                        )
-                        .clicked()
-                    {
-                        self.apply_global_preset(preset);
-                    }
-                }
-            });
-            if self.global_preset == GlobalPreset::Custom {
-                ui.add_space(2.0);
-                pill_badge(
-                    ui,
-                    &self.translator.t("global-custom"),
-                    Color32::from_rgb(100, 116, 139),
-                    Color32::WHITE,
-                );
-            }
-        });
-
-        // 2. Renaming section
-        card(ui, &mut |ui| {
-            ui.label(RichText::new(self.translator.t("section-presets")).strong());
-            ui.add_space(4.0);
+        // ── TOP ACTIVATION TOGGLES: Renommage + Redimensionnement & Compression (Green = ON, Gray = OFF) ──
+        ui.horizontal_wrapped(|ui| {
+            let ren_fill = if self.enable_rename {
+                COLOR_ACTIVE_GREEN
+            } else {
+                COLOR_INACTIVE_GRAY
+            };
             if ui
-                .checkbox(&mut self.enable_rename, self.translator.t("label-enable-rename"))
-                .changed()
+                .add(
+                    egui::Button::new(
+                        RichText::new(self.translator.t("section-presets"))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(ren_fill)
+                    .corner_radius(CornerRadius::same(7)),
+                )
+                .clicked()
             {
-                self.global_preset = GlobalPreset::Custom;
+                self.enable_rename = !self.enable_rename;
                 self.preview_dirty = true;
             }
-            if self.enable_rename {
-                ui.add_space(2.0);
+
+            let res_fill = if self.enable_resize {
+                COLOR_ACTIVE_GREEN
+            } else {
+                COLOR_INACTIVE_GRAY
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(self.translator.t("section-resize"))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(res_fill)
+                    .corner_radius(CornerRadius::same(7)),
+                )
+                .clicked()
+            {
+                self.enable_resize = !self.enable_resize;
+                if self.enable_resize && self.image_config.resize_mode == ResizeMode::None {
+                    self.image_config.resize_mode = ResizeMode::MaxSide;
+                }
+                self.preview_dirty = true;
+            }
+        });
+        ui.add_space(6.0);
+
+        // ── 1. RENAMING CARD (with Date Source & integrated Manual Time Editing) ──
+        if self.enable_rename {
+            card(ui, &mut |ui| {
+                ui.label(RichText::new(self.translator.t("section-presets")).strong());
+                ui.add_space(4.0);
+
                 let mut changed = false;
                 changed |= ui
                     .radio_value(
@@ -958,181 +940,295 @@ impl PhotoResizerApp {
                         self.translator.t("preset-readable"),
                     )
                     .changed();
+
+                ui.add_space(6.0);
+                ui.label(self.translator.t("label-date-source"));
+                egui::ComboBox::from_id_salt("date_source_pref_combo")
+                    .selected_text(match self.time_config.date_source_pref {
+                        DateSourcePreference::Auto => self.translator.t("date-source-auto"),
+                        DateSourcePreference::FileMtime => self.translator.t("date-source-file"),
+                        DateSourcePreference::FilenameDate => {
+                            self.translator.t("date-source-filename")
+                        }
+                    })
+                    .width(ui.available_width() - 8.0)
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.time_config.date_source_pref,
+                                DateSourcePreference::Auto,
+                                self.translator.t("date-source-auto"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.time_config.date_source_pref,
+                                DateSourcePreference::FileMtime,
+                                self.translator.t("date-source-file"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.time_config.date_source_pref,
+                                DateSourcePreference::FilenameDate,
+                                self.translator.t("date-source-filename"),
+                            )
+                            .changed();
+                    });
+
+                // Manual time / timezone editing integrated right inside the Renaming card
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut self.manual_time_edit,
+                        self.translator.t("toggle-manual-time"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if self.manual_time_edit {
+                    ui.add_space(4.0);
+                    ui.label(self.translator.t("label-travel-tz"));
+                    let mut tz_changed = false;
+                    egui::ComboBox::from_id_salt("travel_tz_selector")
+                        .selected_text(&self.travel_tz_choice)
+                        .show_ui(ui, |ui| {
+                            for tz in TRAVEL_TZ_CHOICES {
+                                if ui
+                                    .selectable_value(&mut self.travel_tz_choice, tz.to_string(), tz)
+                                    .changed()
+                                {
+                                    tz_changed = true;
+                                }
+                            }
+                        });
+                    if tz_changed {
+                        self.time_config.travel_tz = if self.travel_tz_choice == "UTC" {
+                            TravelTimeZone::Utc
+                        } else {
+                            TravelTimeZone::Iana(self.travel_tz_choice.clone())
+                        };
+                        changed = true;
+                    }
+
+                    if ui
+                        .checkbox(
+                            &mut self.time_config.mvhd_is_already_local,
+                            self.translator.t("label-mvhd-local"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(self.translator.t("label-photo-shift"));
+                        if ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut self.time_config.photo_no_offset_shift_hours,
+                                )
+                                .range(-24..=24)
+                                .suffix(" h"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label(self.translator.t("label-video-shift"));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.time_config.video_shift_hours)
+                                    .range(-24..=24)
+                                    .suffix(" h"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
+
                 if changed {
-                    self.global_preset = GlobalPreset::Custom;
                     self.preview_dirty = true;
                 }
-            }
-        });
+            });
+        }
 
-        // 3. Resize & Compression section
-        card(ui, &mut |ui| {
-            ui.label(RichText::new(self.translator.t("section-resize")).strong());
-            ui.add_space(4.0);
+        // ── 2. RESIZE & COMPRESSION CARD ──
+        if self.enable_resize {
+            card(ui, &mut |ui| {
+                ui.label(RichText::new(self.translator.t("section-resize")).strong());
+                ui.add_space(4.0);
 
-            let mut changed = false;
-            egui::ComboBox::from_id_salt("resize_mode_combo")
-                .selected_text(match self.image_config.resize_mode {
-                    ResizeMode::None => self.translator.t("resize-none"),
-                    ResizeMode::MaxSide => self.translator.t("resize-max-side"),
-                    ResizeMode::Percentage => self.translator.t("resize-percentage"),
-                    ResizeMode::FitBox => self.translator.t("resize-fit-box"),
-                })
-                .width(ui.available_width() - 8.0)
-                .show_ui(ui, |ui| {
-                    changed |= ui
-                        .selectable_value(
-                            &mut self.image_config.resize_mode,
-                            ResizeMode::None,
-                            self.translator.t("resize-none"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut self.image_config.resize_mode,
-                            ResizeMode::MaxSide,
-                            self.translator.t("resize-max-side"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut self.image_config.resize_mode,
-                            ResizeMode::Percentage,
-                            self.translator.t("resize-percentage"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut self.image_config.resize_mode,
-                            ResizeMode::FitBox,
-                            self.translator.t("resize-fit-box"),
-                        )
-                        .changed();
-                });
-
-            match self.image_config.resize_mode {
-                ResizeMode::None => {}
-                ResizeMode::MaxSide => {
-                    ui.horizontal(|ui| {
-                        ui.label(self.translator.t("resize-max-side"));
+                let mut changed = false;
+                egui::ComboBox::from_id_salt("resize_mode_combo")
+                    .selected_text(match self.image_config.resize_mode {
+                        ResizeMode::MaxSide | ResizeMode::None => {
+                            self.translator.t("resize-max-side")
+                        }
+                        ResizeMode::Percentage => self.translator.t("resize-percentage"),
+                        ResizeMode::FitBox => self.translator.t("resize-fit-box"),
+                    })
+                    .width(ui.available_width() - 8.0)
+                    .show_ui(ui, |ui| {
                         changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut self.image_config.max_side_px)
-                                    .range(100..=16000)
-                                    .speed(20)
-                                    .suffix(" px"),
+                            .selectable_value(
+                                &mut self.image_config.resize_mode,
+                                ResizeMode::MaxSide,
+                                self.translator.t("resize-max-side"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.image_config.resize_mode,
+                                ResizeMode::Percentage,
+                                self.translator.t("resize-percentage"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.image_config.resize_mode,
+                                ResizeMode::FitBox,
+                                self.translator.t("resize-fit-box"),
                             )
                             .changed();
                     });
-                }
-                ResizeMode::Percentage => {
-                    ui.horizontal(|ui| {
-                        ui.label(self.translator.t("resize-percentage"));
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut self.image_config.percentage)
-                                    .range(5..=200)
-                                    .suffix(" %"),
-                            )
-                            .changed();
-                    });
-                }
-                ResizeMode::FitBox => {
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut self.image_config.box_width_px)
-                                    .range(100..=16000)
-                                    .suffix(" px"),
-                            )
-                            .changed();
-                        ui.label("×");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut self.image_config.box_height_px)
-                                    .range(100..=16000)
-                                    .suffix(" px"),
-                            )
-                            .changed();
-                    });
-                }
-            }
 
-            if self.image_config.resize_mode != ResizeMode::None {
+                match self.image_config.resize_mode {
+                    ResizeMode::MaxSide | ResizeMode::None => {
+                        ui.horizontal(|ui| {
+                            ui.label(self.translator.t("resize-max-side"));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.image_config.max_side_px)
+                                        .range(100..=16000)
+                                        .speed(20)
+                                        .suffix(" px"),
+                                )
+                                .changed();
+                        });
+                    }
+                    ResizeMode::Percentage => {
+                        ui.horizontal(|ui| {
+                            ui.label(self.translator.t("resize-percentage"));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.image_config.percentage)
+                                        .range(5..=200)
+                                        .suffix(" %"),
+                                )
+                                .changed();
+                        });
+                    }
+                    ResizeMode::FitBox => {
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.image_config.box_width_px)
+                                        .range(100..=16000)
+                                        .suffix(" px"),
+                                )
+                                .changed();
+                            ui.label("×");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.image_config.box_height_px)
+                                        .range(100..=16000)
+                                        .suffix(" px"),
+                                )
+                                .changed();
+                        });
+                    }
+                }
+
                 changed |= ui
                     .checkbox(
                         &mut self.image_config.no_upscale,
                         self.translator.t("label-no-upscale"),
                     )
                     .changed();
-            }
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(self.translator.t("label-format"));
-                egui::ComboBox::from_id_salt("output_format_combo")
-                    .selected_text(match self.image_config.output_format {
-                        OutputFormat::Original => self.translator.t("format-original"),
-                        OutputFormat::WebP => "WebP".to_string(),
-                        OutputFormat::Jpeg => "JPEG".to_string(),
-                        OutputFormat::Png => "PNG".to_string(),
-                    })
-                    .show_ui(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(self.translator.t("label-format"));
+                    egui::ComboBox::from_id_salt("output_format_combo")
+                        .selected_text(match self.image_config.output_format {
+                            OutputFormat::Original => self.translator.t("format-original"),
+                            OutputFormat::WebP => "WebP".to_string(),
+                            OutputFormat::Jpeg => "JPEG".to_string(),
+                            OutputFormat::Png => "PNG".to_string(),
+                        })
+                        .show_ui(ui, |ui| {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::Original,
+                                    self.translator.t("format-original"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::WebP,
+                                    "WebP",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::Jpeg,
+                                    "JPEG",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::Png,
+                                    "PNG",
+                                )
+                                .changed();
+                        });
+                });
+
+                if matches!(
+                    self.image_config.output_format,
+                    OutputFormat::Jpeg | OutputFormat::Original
+                ) {
+                    ui.horizontal(|ui| {
+                        ui.label(self.translator.t("label-quality"));
                         changed |= ui
-                            .selectable_value(
-                                &mut self.image_config.output_format,
-                                OutputFormat::Original,
-                                self.translator.t("format-original"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut self.image_config.output_format, OutputFormat::WebP, "WebP")
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut self.image_config.output_format, OutputFormat::Jpeg, "JPEG")
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut self.image_config.output_format, OutputFormat::Png, "PNG")
+                            .add(egui::Slider::new(&mut self.image_config.quality, 10..=100))
                             .changed();
                     });
-            });
+                }
 
-            if matches!(
-                self.image_config.output_format,
-                OutputFormat::Jpeg | OutputFormat::Original
-            ) && self.image_config.is_transform_active()
-            {
-                ui.horizontal(|ui| {
-                    ui.label(self.translator.t("label-quality"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.image_config.quality, 10..=100))
-                        .changed();
-                });
-            }
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.preserve_mtime,
+                        self.translator.t("label-preserve-mtime"),
+                    )
+                    .changed();
 
-            changed |= ui
-                .checkbox(
-                    &mut self.image_config.preserve_mtime,
-                    self.translator.t("label-preserve-mtime"),
-                )
-                .changed();
-
-            if self.image_config.is_transform_active() {
                 changed |= ui
                     .checkbox(
                         &mut self.image_config.keep_original_if_larger,
                         self.translator.t("label-keep-if-larger"),
                     )
                     .changed();
-            }
 
-            if changed {
-                self.global_preset = GlobalPreset::Custom;
-                self.preview_dirty = true;
-            }
-        });
+                if changed {
+                    self.preview_dirty = true;
+                }
+            });
+        }
 
-        // 4. Destination section
+        // ── 3. DESTINATION CARD ──
         card(ui, &mut |ui| {
             ui.label(RichText::new(self.translator.t("section-destination")).strong());
             ui.add_space(4.0);
@@ -1161,97 +1257,72 @@ impl PhotoResizerApp {
             }
         });
 
-        // 5. Manual time/timezone editing — HIDDEN unless user explicitly activates it
-        card(ui, &mut |ui| {
-            if ui
-                .checkbox(
-                    &mut self.manual_time_edit,
-                    self.translator.t("toggle-manual-time"),
-                )
-                .changed()
-            {
-                self.preview_dirty = true;
-            }
-
-            if self.manual_time_edit {
-                ui.add_space(6.0);
-                ui.label(self.translator.t("label-travel-tz"));
-                let mut tz_changed = false;
-                egui::ComboBox::from_id_salt("travel_tz_selector")
-                    .selected_text(&self.travel_tz_choice)
-                    .show_ui(ui, |ui| {
-                        for tz in TRAVEL_TZ_CHOICES {
-                            if ui
-                                .selectable_value(&mut self.travel_tz_choice, tz.to_string(), tz)
-                                .changed()
-                            {
-                                tz_changed = true;
-                            }
-                        }
-                    });
-                if tz_changed {
-                    self.time_config.travel_tz = if self.travel_tz_choice == "UTC" {
-                        TravelTimeZone::Utc
-                    } else {
-                        TravelTimeZone::Iana(self.travel_tz_choice.clone())
-                    };
-                    self.preview_dirty = true;
-                }
-
-                if ui
-                    .checkbox(
-                        &mut self.time_config.mvhd_is_already_local,
-                        self.translator.t("label-mvhd-local"),
-                    )
-                    .changed()
-                {
-                    self.preview_dirty = true;
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label(self.translator.t("label-photo-shift"));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.time_config.photo_no_offset_shift_hours)
-                                .range(-24..=24)
-                                .suffix(" h"),
-                        )
-                        .changed()
-                    {
-                        self.preview_dirty = true;
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label(self.translator.t("label-video-shift"));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.time_config.video_shift_hours)
-                                .range(-24..=24)
-                                .suffix(" h"),
-                        )
-                        .changed()
-                    {
-                        self.preview_dirty = true;
-                    }
-                });
-            }
-        });
-
-        // 6. Dry-run & startup update preference (no "(opt-in)" label)
+        // ── 4. SIMULATION + VALIDATE BUTTON RIGHT UNDERNEATH + CHECK-ONLY AUTO UPDATE ──
         card(ui, &mut |ui| {
             ui.checkbox(&mut self.dry_run, self.translator.t("label-dry-run"));
-            ui.checkbox(
-                &mut self.auto_check_updates,
-                self.translator.t("label-auto-check-updates"),
-            );
+            ui.add_space(6.0);
+
+            if let Some(batch) = &self.running_batch {
+                if icon_button(
+                    ui,
+                    IconKind::Stop,
+                    &self.translator.t("btn-cancel"),
+                    Color32::from_rgb(220, 38, 38),
+                    Color32::WHITE,
+                    true,
+                )
+                .clicked()
+                {
+                    batch.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                let (icon, label, fill) = if self.dry_run {
+                    (
+                        IconKind::Eye,
+                        self.translator.t("btn-run-dry"),
+                        Color32::from_rgb(217, 119, 6),
+                    )
+                } else {
+                    (
+                        IconKind::Play,
+                        self.translator.t("btn-run-apply"),
+                        COLOR_ACTIVE_GREEN,
+                    )
+                };
+                if icon_button(
+                    ui,
+                    icon,
+                    &label,
+                    fill,
+                    Color32::WHITE,
+                    !self.preview_rows.is_empty(),
+                )
+                .clicked()
+                {
+                    self.trigger_execution();
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(2.0);
+            if ui
+                .checkbox(
+                    &mut self.auto_check_updates,
+                    self.translator.t("label-auto-check-updates"),
+                )
+                .changed()
+                && self.auto_check_updates
+            {
+                self.start_update_check();
+            }
         });
     }
 
     fn render_central_panel(&mut self, ui: &mut egui::Ui) {
         let is_running = self.running_batch.is_some();
 
-        // Main action toolbar
+        // Main file-input toolbar
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if icon_button(
@@ -1288,7 +1359,7 @@ impl PhotoResizerApp {
                 ui,
                 IconKind::Trash,
                 &self.translator.t("btn-clear"),
-                Color32::from_rgb(100, 116, 139),
+                COLOR_INACTIVE_GRAY,
                 Color32::WHITE,
                 !is_running && !self.items.is_empty(),
             )
@@ -1299,50 +1370,6 @@ impl PhotoResizerApp {
                 self.preview_rows.clear();
                 self.last_action_message = None;
             }
-
-            // Right-aligned primary CTA: Start processing / Simulate / Cancel
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(batch) = &self.running_batch {
-                    if icon_button(
-                        ui,
-                        IconKind::Stop,
-                        &self.translator.t("btn-cancel"),
-                        Color32::from_rgb(220, 38, 38),
-                        Color32::WHITE,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        batch.cancel.store(true, Ordering::Relaxed);
-                    }
-                } else {
-                    let (icon, label, fill) = if self.dry_run {
-                        (
-                            IconKind::Eye,
-                            self.translator.t("btn-run-dry"),
-                            Color32::from_rgb(217, 119, 6),
-                        )
-                    } else {
-                        (
-                            IconKind::Play,
-                            self.translator.t("btn-run-apply"),
-                            Color32::from_rgb(16, 185, 129),
-                        )
-                    };
-                    if icon_button(
-                        ui,
-                        icon,
-                        &label,
-                        fill,
-                        Color32::WHITE,
-                        !self.preview_rows.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        self.trigger_execution();
-                    }
-                }
-            });
         });
 
         // Quick selection & exclusion buttons
@@ -1400,7 +1427,7 @@ impl PhotoResizerApp {
             let color = if *is_err {
                 Color32::from_rgb(239, 68, 68)
             } else {
-                Color32::from_rgb(16, 185, 129)
+                COLOR_ACTIVE_GREEN
             };
             ui.label(RichText::new(msg).color(color).strong());
         }
@@ -1502,6 +1529,7 @@ impl PhotoResizerApp {
                                 DateSource::QuickTimeCreationDate | DateSource::Mp4MvhdUtc => {
                                     Color32::from_rgb(30, 58, 138)
                                 }
+                                DateSource::Filename => Color32::from_rgb(14, 116, 144),
                                 DateSource::Mtime => Color32::from_rgb(180, 83, 9),
                                 _ => Color32::from_rgb(71, 85, 105),
                             };
@@ -1517,12 +1545,10 @@ impl PhotoResizerApp {
                             let (status_key, st_bg) = if !checked
                                 && !matches!(row.status, PreviewStatus::Skipped(_))
                             {
-                                ("status-excluded", Color32::from_rgb(100, 116, 139))
+                                ("status-excluded", COLOR_INACTIVE_GRAY)
                             } else {
                                 match row.status {
-                                    PreviewStatus::Rename => {
-                                        ("status-rename", Color32::from_rgb(16, 185, 129))
-                                    }
+                                    PreviewStatus::Rename => ("status-rename", COLOR_ACTIVE_GREEN),
                                     PreviewStatus::Unchanged => {
                                         ("status-unchanged", Color32::from_rgb(71, 85, 105))
                                     }
@@ -1547,8 +1573,6 @@ impl PhotoResizerApp {
     }
 
     fn render_update_banner(&mut self, ui: &mut egui::Ui) {
-        let mut download_release: Option<ReleaseInfo> = None;
-
         match &self.update_state {
             UpdateState::Idle => {}
             UpdateState::Checking => {
@@ -1570,7 +1594,7 @@ impl PhotoResizerApp {
                 );
             }
             UpdateState::Available { release } => {
-                let release_clone = release.clone();
+                let html_url = release.html_url.clone();
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1584,44 +1608,20 @@ impl PhotoResizerApp {
                         .color(Color32::from_rgb(56, 189, 248))
                         .strong(),
                     );
-                    if self.dist.supports_auto_apply()
-                        && release.asset_download_url.is_some()
-                        && release.checksums_url.is_some()
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(self.translator.t("btn-install-update"))
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(16, 185, 129))
-                                .corner_radius(CornerRadius::same(6)),
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(self.translator.t("btn-open-release"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
                             )
-                            .clicked()
+                            .fill(Color32::from_rgb(37, 99, 235))
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
                     {
-                        download_release = Some(release_clone.clone());
+                        let _ = open::that(&html_url);
                     }
-                    if ui.button(self.translator.t("btn-open-release")).clicked() {
-                        let _ = open::that(&release_clone.html_url);
-                    }
-                });
-            }
-            UpdateState::Downloading => {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(self.translator.t("update-downloading"));
-                });
-            }
-            UpdateState::ReadyToRestart { downloaded_path } => {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(self.translator.t("update-ready"))
-                            .color(Color32::from_rgb(34, 197, 94))
-                            .strong(),
-                    );
-                    ui.monospace(downloaded_path.display().to_string());
                 });
             }
             UpdateState::Error(err) => {
@@ -1639,10 +1639,7 @@ impl PhotoResizerApp {
                     }
                 });
             }
-        }
-
-        if let Some(rel) = download_release {
-            self.start_update_download(rel);
+            UpdateState::Downloading | UpdateState::ReadyToRestart { .. } => {}
         }
     }
 }

@@ -1,33 +1,28 @@
 app-title = Photo Resizer & Renamer
 mode-portable = Portable
-mode-standard = Standard
 
 btn-add-files = Add files
 btn-add-folder = Add folder
 btn-clear = Clear
 btn-sponsor = Sponsor
 btn-check-updates = Updates
-btn-install-update = Update now
 btn-open-release = Open release
-btn-run-dry = Simulate
-btn-run-apply = Start processing
+btn-run-dry = Run simulation
+btn-run-apply = Apply changes
 btn-cancel = Cancel
 btn-choose-output = Output folder…
 
-section-global-preset = Quick preset
-global-sort = Sort folder
-global-web = Web (1920px WebP)
-global-share = Share (1600px JPEG)
-global-custom = Custom
-
 section-presets = Renaming
-label-enable-rename = Rename files
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
 preset-compact = YYYYMMDD_HHMMSS
-preset-readable = YYYY-MM-DD_HH-MM-SS
+preset-readable = YYYY_MM_DD_HH_MM_SS
+
+label-date-source = Date source
+date-source-auto = Automatic (EXIF / video)
+date-source-file = File date (mtime)
+date-source-filename = Date from filename
 
 section-resize = Resize & Compression
-resize-none = No resize
 resize-max-side = Max side (px)
 resize-percentage = Percentage (%)
 resize-fit-box = Fit box W × H (px)
@@ -49,7 +44,7 @@ label-photo-shift = Shift photos without offset (± h)
 label-video-shift = Shift videos (± h)
 
 label-dry-run = Dry-run mode (zero writes)
-label-auto-check-updates = Check for updates on startup
+label-auto-check-updates = Automatically check for new versions
 
 filter-all = Select all
 filter-none = Deselect all
@@ -75,9 +70,7 @@ status-excluded = Excluded
 
 update-checking = Checking GitHub Releases…
 update-up-to-date = Up to date (v{ $version }).
-update-available = Version v{ $version } available (current: v{ $current }).
-update-downloading = Downloading and verifying SHA-256…
-update-ready = Update verified (SHA-256 OK). Restart required.
+update-available = New version v{ $version } available (current: v{ $current }).
 update-error = Failed: { $error }
 
 summary-counts = { $selected }/{ $total } selected · { $renames } ready · { $collisions } collisions · { $unchanged } unchanged

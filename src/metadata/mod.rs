@@ -11,8 +11,8 @@ use exif::{In, Reader, Tag};
 use jiff::Timestamp;
 
 use crate::wall_clock::{
-    MediaKind, RawMediaTimestamp, WallClock, parse_exif_datetime, parse_offset,
-    parse_quicktime_creation_date,
+    MediaKind, RawMediaTimestamp, WallClock, parse_exif_datetime, parse_filename_datetime,
+    parse_offset, parse_quicktime_creation_date,
 };
 
 /// Seconds between 1904-01-01T00:00:00Z (MP4/QuickTime epoch) and 1970-01-01T00:00:00Z (Unix epoch).
@@ -36,6 +36,11 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
         .and_then(|m| m.modified().ok())
         .and_then(|st| Timestamp::try_from(st).ok());
 
+    let filename_wall_clock = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_filename_datetime);
+
     let mut raw = RawMediaTimestamp {
         media_kind,
         exif_datetime: None,
@@ -44,6 +49,7 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
         quicktime_wall_clock: None,
         quicktime_offset_hint: None,
         mvhd_utc: None,
+        filename_wall_clock,
         mtime_utc,
     };
     let mut orientation: u16 = 1;
