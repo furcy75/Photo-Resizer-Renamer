@@ -287,7 +287,7 @@ fn parse_meta_box<R: Read + Seek>(
     let mut target_key_index: Option<u32> = None;
     let mut ilst_slice: Option<&[u8]> = None;
 
-    let mut pos = offset;
+    let mut pos: usize = offset;
     while pos.checked_add(8).is_some_and(|s| s <= data.len()) {
         let size =
             u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
