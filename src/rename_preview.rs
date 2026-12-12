@@ -19,7 +19,7 @@ pub enum RenamePreset {
     /// Default: `IMG_YYYYMMDD_HHMMSS` (e.g. `IMG_20260714_184205.jpg`).
     #[default]
     CameraImg,
-    /// Google Pixel style: `PXL_YYYYMMDD_HHMMSS` (e.g. `PXL_20260714_184205.jpg`).
+    /// Google Pixel style: `PXL_YYYYMMDD_HHMMSSmmm` (e.g. `PXL_20260714_184205412.jpg`).
     PixelPxl,
     /// Compact without prefix: `YYYYMMDD_HHMMSS` (e.g. `20260714_184205.jpg`).
     Compact,
@@ -131,7 +131,10 @@ pub fn build_rename_preview(
         let ext = normalize_extension(&input.output_extension);
         let base_name = match preset {
             RenamePreset::CameraImg => format_with_ext(&format!("IMG_{}", wc.format_compact()), &ext),
-            RenamePreset::PixelPxl => format_with_ext(&format!("PXL_{}", wc.format_compact()), &ext),
+            RenamePreset::PixelPxl => format_with_ext(
+                &format!("PXL_{}{:03}", wc.format_compact(), rt.subsec_ms.min(999)),
+                &ext,
+            ),
             RenamePreset::Compact => format_with_ext(&wc.format_compact(), &ext),
             RenamePreset::Readable => format_with_ext(&wc.format_readable(), &ext),
         };
@@ -377,6 +380,7 @@ mod tests {
                     quicktime_offset_hint: None,
                     mvhd_utc: None,
                     filename_wall_clock: None,
+                    subsec_ms: 412,
                     mtime_utc: Some(utc("2026-07-14T09:42:05Z")),
                 },
                 pre_skip: None,
@@ -395,6 +399,7 @@ mod tests {
                     quicktime_offset_hint: None,
                     mvhd_utc: Some(utc("2026-07-14T09:42:12Z")),
                     filename_wall_clock: None,
+                    subsec_ms: 0,
                     mtime_utc: Some(utc("2026-07-14T09:42:12Z")),
                 },
                 pre_skip: None,
@@ -418,10 +423,10 @@ mod tests {
         assert_eq!(rows_compact[0].resolved_target_name, "20260714_184205.jpg");
         assert_eq!(rows_compact[1].resolved_target_name, "20260714_184212.mp4");
 
-        // Toggle to Pixel (PXL_) without re-reading any files
+        // Toggle to Pixel (PXL_YYYYMMDD_HHMMSSmmm) without re-reading any files
         let rows_pxl = build_rename_preview(&inputs, RenamePreset::PixelPxl, &cfg);
-        assert_eq!(rows_pxl[0].resolved_target_name, "PXL_20260714_184205.jpg");
-        assert_eq!(rows_pxl[1].resolved_target_name, "PXL_20260714_184212.mp4");
+        assert_eq!(rows_pxl[0].resolved_target_name, "PXL_20260714_184205412.jpg");
+        assert_eq!(rows_pxl[1].resolved_target_name, "PXL_20260714_184212000.mp4");
     }
 
     #[test]
@@ -436,6 +441,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: None,
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: None,
         };
 
@@ -513,6 +519,7 @@ mod tests {
                     quicktime_offset_hint: None,
                     mvhd_utc: None,
                     filename_wall_clock: None,
+                    subsec_ms: 0,
                     mtime_utc: None,
                 },
                 pre_skip: None,
@@ -531,6 +538,7 @@ mod tests {
                     quicktime_offset_hint: None,
                     mvhd_utc: None,
                     filename_wall_clock: None,
+                    subsec_ms: 0,
                     mtime_utc: None,
                 },
                 pre_skip: None,

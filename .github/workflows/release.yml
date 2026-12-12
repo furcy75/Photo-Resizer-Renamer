@@ -94,7 +94,8 @@ jobs:
           mkdir -p AppDir/usr/bin
           cp target/release/photo-resizer-renamer AppDir/usr/bin/photo-resizer-renamer
           cp packaging/linux/photo-resizer-renamer.desktop AppDir/photo-resizer-renamer.desktop
-          cp packaging/linux/photo-resizer-renamer.svg AppDir/photo-resizer-renamer.svg
+          cp packaging/linux/photo-resizer-renamer.png AppDir/photo-resizer-renamer.png
+          cp packaging/linux/photo-resizer-renamer.png AppDir/.DirIcon
           cat << 'EOF' > AppDir/AppRun
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"

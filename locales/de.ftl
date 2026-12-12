@@ -16,7 +16,7 @@ op-inactive = AUS
 
 section-presets = Umbenennung
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
-preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSS)
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm)
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 
@@ -46,7 +46,6 @@ label-mvhd-local = MP4/MOV-Videos bereits in Ortszeit
 label-photo-shift = Versatz Fotos ohne Offset (± Std.)
 label-video-shift = Versatz Videos (± Std.)
 
-label-auto-check-updates = Automatisch nach neuer Version suchen
 
 filter-all = Alle auswählen
 filter-none = Alle abwählen

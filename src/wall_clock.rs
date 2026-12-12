@@ -271,6 +271,8 @@ pub struct RawMediaTimestamp {
     pub mvhd_utc: Option<Timestamp>,
     /// Date/time extracted directly from the original filename (if present).
     pub filename_wall_clock: Option<WallClock>,
+    /// Subsecond milliseconds (0..=999) from EXIF `SubSecTimeOriginal` or Pixel filename.
+    pub subsec_ms: u16,
     /// Filesystem modification time (`mtime`) as UTC timestamp.
     pub mtime_utc: Option<Timestamp>,
 }
@@ -297,6 +299,8 @@ impl RawMediaTimestamp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTime {
     pub wall_clock: Option<WallClock>,
+    /// Subsecond milliseconds (0..=999), used by Pixel `PXL_YYYYMMDD_HHMMSSmmm` format.
+    pub subsec_ms: u16,
     pub source: DateSource,
     pub applied_offset: Option<Offset>,
     pub offset_source: OffsetSource,
@@ -349,6 +353,18 @@ fn resolve_single(
     proximity_window_secs: u64,
     config: &TimeResolutionConfig,
 ) -> ResolvedTime {
+    let mut resolved = resolve_single_inner(item, anchors, travel_tz, proximity_window_secs, config);
+    resolved.subsec_ms = item.subsec_ms.min(999);
+    resolved
+}
+
+fn resolve_single_inner(
+    item: &RawMediaTimestamp,
+    anchors: &[(Timestamp, Offset)],
+    travel_tz: &TimeZone,
+    proximity_window_secs: u64,
+    config: &TimeResolutionConfig,
+) -> ResolvedTime {
     let manual_shift = match item.media_kind {
         MediaKind::Image => config.photo_no_offset_shift_hours,
         MediaKind::Video => config.video_shift_hours,
@@ -361,6 +377,7 @@ fn resolve_single(
             let wc = WallClock::from_datetime(zoned.datetime());
             return ResolvedTime {
                 wall_clock: Some(wc.shift_hours(manual_shift)),
+                subsec_ms: 0,
                 source: DateSource::Mtime,
                 applied_offset: Some(zoned.offset()),
                 offset_source: OffsetSource::TravelTimeZone,
@@ -369,6 +386,7 @@ fn resolve_single(
         }
         return ResolvedTime {
             wall_clock: None,
+            subsec_ms: 0,
             source: DateSource::None,
             applied_offset: None,
             offset_source: OffsetSource::None,
@@ -381,6 +399,7 @@ fn resolve_single(
         if let Some(wc) = item.filename_wall_clock {
             return ResolvedTime {
                 wall_clock: Some(wc.shift_hours(manual_shift)),
+                subsec_ms: 0,
                 source: DateSource::Filename,
                 applied_offset: None,
                 offset_source: OffsetSource::None,
@@ -392,6 +411,7 @@ fn resolve_single(
             let wc = WallClock::from_datetime(zoned.datetime());
             return ResolvedTime {
                 wall_clock: Some(wc.shift_hours(manual_shift)),
+                subsec_ms: 0,
                 source: DateSource::Mtime,
                 applied_offset: Some(zoned.offset()),
                 offset_source: OffsetSource::TravelTimeZone,
@@ -400,6 +420,7 @@ fn resolve_single(
         }
         return ResolvedTime {
             wall_clock: None,
+            subsec_ms: 0,
             source: DateSource::None,
             applied_offset: None,
             offset_source: OffsetSource::None,
@@ -426,6 +447,7 @@ fn resolve_single(
         };
         return ResolvedTime {
             wall_clock: Some(wc.shift_hours(shift)),
+            subsec_ms: 0,
             source,
             applied_offset: item.exif_offset_hint,
             offset_source,
@@ -447,6 +469,7 @@ fn resolve_single(
         };
         return ResolvedTime {
             wall_clock: Some(wc.shift_hours(shift)),
+            subsec_ms: 0,
             source: DateSource::QuickTimeCreationDate,
             applied_offset: item.quicktime_offset_hint,
             offset_source,
@@ -466,6 +489,7 @@ fn resolve_single(
             let wc = WallClock::from_datetime(Offset::UTC.to_datetime(mvhd_utc));
             return ResolvedTime {
                 wall_clock: Some(wc.shift_hours(shift)),
+                subsec_ms: 0,
                 source: DateSource::Mp4MvhdLocal,
                 applied_offset: None,
                 offset_source: OffsetSource::None,
@@ -479,6 +503,7 @@ fn resolve_single(
             let wc = WallClock::from_datetime(offset.to_datetime(mvhd_utc));
             return ResolvedTime {
                 wall_clock: Some(wc.shift_hours(shift)),
+                subsec_ms: 0,
                 source: DateSource::Mp4MvhdUtc,
                 applied_offset: Some(offset),
                 offset_source: OffsetSource::ProximityInferred { delta_seconds },
@@ -490,6 +515,7 @@ fn resolve_single(
         let wc = WallClock::from_datetime(zoned.datetime());
         return ResolvedTime {
             wall_clock: Some(wc.shift_hours(shift)),
+            subsec_ms: 0,
             source: DateSource::Mp4MvhdUtc,
             applied_offset: Some(zoned.offset()),
             offset_source: OffsetSource::TravelTimeZone,
@@ -507,6 +533,7 @@ fn resolve_single(
         };
         return ResolvedTime {
             wall_clock: Some(wc.shift_hours(shift)),
+            subsec_ms: 0,
             source: DateSource::Mtime,
             applied_offset: Some(zoned.offset()),
             offset_source: OffsetSource::TravelTimeZone,
@@ -516,6 +543,7 @@ fn resolve_single(
 
     ResolvedTime {
         wall_clock: None,
+        subsec_ms: 0,
         source: DateSource::None,
         applied_offset: None,
         offset_source: OffsetSource::None,
@@ -735,6 +763,16 @@ pub fn parse_filename_datetime(filename: &str) -> Option<WallClock> {
     None
 }
 
+/// Parses EXIF `SubSecTimeOriginal` (e.g. `"4"` -> 400, `"41"` -> 410, `"412"` -> 412) into 0..=999 ms.
+pub fn parse_subsec_ms(raw: &str) -> u16 {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).take(3).collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    let padded = format!("{digits:0<3}");
+    padded.parse::<u16>().unwrap_or(0).min(999)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +798,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: None,
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: Some(utc("2026-07-14T09:42:05Z")),
         };
 
@@ -773,6 +812,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: Some(utc("2026-07-14T09:42:12Z")),
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: Some(utc("2026-07-14T09:42:12Z")),
         };
 
@@ -814,6 +854,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: None,
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: None,
         };
         // Video in Paris 10 minutes later: 08:10:00Z -> must become 10:10:00 (+02:00)
@@ -826,6 +867,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: Some(utc("2026-07-12T08:10:00Z")),
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: None,
         };
 
@@ -839,6 +881,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: None,
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: None,
         };
         // Video in Tokyo 30 minutes later: 09:30:00Z -> must become 18:30:00 (+09:00)
@@ -851,6 +894,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: Some(utc("2026-07-14T09:30:00Z")),
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: None,
         };
 
@@ -888,6 +932,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: None,
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: Some(utc("2026-07-14T10:00:00Z")),
         };
 
@@ -922,6 +967,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: None,
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: None,
         };
         let dslr_left_on_paris_time = RawMediaTimestamp {
@@ -933,6 +979,7 @@ mod tests {
             quicktime_offset_hint: None,
             mvhd_utc: None,
             filename_wall_clock: None,
+            subsec_ms: 0,
             mtime_utc: None,
         };
 

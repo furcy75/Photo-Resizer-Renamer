@@ -8,6 +8,7 @@ DefaultDirName={autopf}\Photo Resizer & Renamer
 DefaultGroupName=Photo Resizer & Renamer
 DisableProgramGroupPage=yes
 LicenseFile=..\..\LICENSE
+SetupIconFile=..\..\assets\app.ico
 OutputDir=..\..\dist
 OutputBaseFilename=photo-resizer-renamer-setup-x64
 Compression=lzma2

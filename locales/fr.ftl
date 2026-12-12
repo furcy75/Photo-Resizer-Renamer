@@ -16,7 +16,7 @@ op-inactive = DÉSACTIVÉ
 
 section-presets = Renommage
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
-preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSS)
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm)
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 
@@ -46,7 +46,6 @@ label-mvhd-local = Vidéos MP4/MOV déjà en heure locale
 label-photo-shift = Décalage photos sans offset (± h)
 label-video-shift = Décalage vidéos (± h)
 
-label-auto-check-updates = Vérifier automatiquement une nouvelle version
 
 filter-all = Tout cocher
 filter-none = Tout décocher

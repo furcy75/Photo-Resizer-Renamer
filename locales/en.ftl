@@ -16,7 +16,7 @@ op-inactive = OFF
 
 section-presets = Renaming
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
-preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSS)
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm)
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 
@@ -46,7 +46,6 @@ label-mvhd-local = MP4/MOV videos already in local time
 label-photo-shift = Shift photos without offset (± h)
 label-video-shift = Shift videos (± h)
 
-label-auto-check-updates = Automatically check for new versions
 
 filter-all = Select all
 filter-none = Deselect all

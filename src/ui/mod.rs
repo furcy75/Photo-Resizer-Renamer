@@ -53,7 +53,21 @@ const COLOR_ACTIVE_GREEN: Color32 = Color32::from_rgb(16, 185, 129);
 const COLOR_INACTIVE_GRAY: Color32 = Color32::from_rgb(100, 116, 139);
 
 enum UpdateEvent {
-    CheckFinished(Result<UpdateCheckOutcome, String>),
+    CheckFinished {
+        silent: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Type,
+    Folder,
+    Current,
+    Target,
+    Source,
+    Offset,
+    Status,
 }
 
 struct LoadedItem {
@@ -96,10 +110,13 @@ pub struct PhotoResizerApp {
     pub in_place: bool,
     pub output_dir: Option<PathBuf>,
 
-    // Check-only update notification
-    pub auto_check_updates: bool,
+    // Automatic check-only update notification on startup + top-bar button
     pub update_state: UpdateState,
     update_rx: Option<Receiver<UpdateEvent>>,
+
+    // Table sorting
+    pub sort_column: Option<SortColumn>,
+    pub sort_asc: bool,
 
     // Loaded media state
     items: Vec<LoadedItem>,
@@ -126,7 +143,7 @@ impl PhotoResizerApp {
             ..ImageProcessConfig::default()
         };
 
-        Self {
+        let mut app = Self {
             storage,
             dist,
             translator: Translator::new(lang),
@@ -140,9 +157,10 @@ impl PhotoResizerApp {
             image_config,
             in_place: true,
             output_dir: None,
-            auto_check_updates: false,
             update_state: UpdateState::Idle,
             update_rx: None,
+            sort_column: None,
+            sort_asc: true,
             items: Vec::new(),
             seen_canonical: HashSet::new(),
             next_id: 1,
@@ -150,7 +168,10 @@ impl PhotoResizerApp {
             preview_dirty: false,
             running_batch: None,
             last_action_message: None,
-        }
+        };
+        // Silently check GitHub Releases on startup; only notifies if a newer version exists.
+        app.start_update_check(true);
+        app
     }
 
     fn effective_image_config(&self) -> ImageProcessConfig {
@@ -166,18 +187,20 @@ impl PhotoResizerApp {
         }
     }
 
-    fn start_update_check(&mut self) {
+    fn start_update_check(&mut self, silent: bool) {
         if matches!(self.update_state, UpdateState::Checking) {
             return;
         }
-        self.update_state = UpdateState::Checking;
+        if !silent {
+            self.update_state = UpdateState::Checking;
+        }
         let dist = self.dist;
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
 
         std::thread::spawn(move || {
-            let res = check_latest_release(dist).map_err(|e| e.to_string());
-            let _ = tx.send(UpdateEvent::CheckFinished(res));
+            let result = check_latest_release(dist).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::CheckFinished { silent, result });
         });
     }
 
@@ -185,17 +208,27 @@ impl PhotoResizerApp {
         if let Some(rx) = &self.update_rx {
             if let Ok(event) = rx.try_recv() {
                 match event {
-                    UpdateEvent::CheckFinished(Ok(UpdateCheckOutcome::UpToDate { current })) => {
-                        self.update_state = UpdateState::UpToDate { version: current };
+                    UpdateEvent::CheckFinished {
+                        silent,
+                        result: Ok(UpdateCheckOutcome::UpToDate { current }),
+                    } => {
+                        if !silent {
+                            self.update_state = UpdateState::UpToDate { version: current };
+                        }
                     }
-                    UpdateEvent::CheckFinished(Ok(UpdateCheckOutcome::UpdateAvailable {
-                        release,
+                    UpdateEvent::CheckFinished {
+                        result: Ok(UpdateCheckOutcome::UpdateAvailable { release, .. }),
                         ..
-                    })) => {
+                    } => {
                         self.update_state = UpdateState::Available { release };
                     }
-                    UpdateEvent::CheckFinished(Err(err)) => {
-                        self.update_state = UpdateState::Error(err);
+                    UpdateEvent::CheckFinished {
+                        silent,
+                        result: Err(err),
+                    } => {
+                        if !silent {
+                            self.update_state = UpdateState::Error(err);
+                        }
                     }
                 }
                 self.update_rx = None;
@@ -583,7 +616,7 @@ impl PhotoResizerApp {
         }
         match self.rename_preset {
             RenamePreset::CameraImg => "IMG_YYYYMMDD_HHMMSS".to_string(),
-            RenamePreset::PixelPxl => "PXL_YYYYMMDD_HHMMSS".to_string(),
+            RenamePreset::PixelPxl => "PXL_YYYYMMDD_HHMMSSmmm".to_string(),
             RenamePreset::Compact => "YYYYMMDD_HHMMSS".to_string(),
             RenamePreset::Readable => "YYYY_MM_DD_HH_MM_SS".to_string(),
         }
@@ -616,7 +649,10 @@ impl PhotoResizerApp {
 impl eframe::App for PhotoResizerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_tasks();
-        if self.running_batch.is_some() || matches!(self.update_state, UpdateState::Checking) {
+        if self.running_batch.is_some()
+            || self.update_rx.is_some()
+            || matches!(self.update_state, UpdateState::Checking)
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
@@ -692,7 +728,7 @@ impl eframe::App for PhotoResizerApp {
                         )
                         .clicked()
                         {
-                            self.start_update_check();
+                            self.start_update_check(false);
                         }
 
                         // Language dropdown with painted country flags
@@ -993,32 +1029,38 @@ impl PhotoResizerApp {
                 Color32::WHITE,
             );
 
-            // Middle title + subtitle
+            // Middle title + subtitle strictly clipped before the ON/OFF pill (zero overlap guaranteed)
             let text_left = icon_box.max.x + 10.0;
+            let text_right = (pill_rect.min.x - 8.0).max(text_left + 10.0);
+            let text_clip = Rect::from_min_max(
+                Pos2::new(text_left, rect.min.y + 4.0),
+                Pos2::new(text_right, rect.max.y - 4.0),
+            );
+            let clipped_painter = ui.painter().with_clip_rect(text_clip);
             let text_color = ui.visuals().text_color();
-            let title_galley = ui.painter().layout_no_wrap(
+            let title_galley = clipped_painter.layout_no_wrap(
                 title.to_string(),
-                egui::FontId::proportional(13.5),
+                egui::FontId::proportional(13.0),
                 text_color,
             );
-            let sub_galley = ui.painter().layout_no_wrap(
+            let sub_galley = clipped_painter.layout_no_wrap(
                 subtitle.to_string(),
                 egui::FontId::proportional(11.0),
-                text_color.gamma_multiply(0.72),
+                text_color.gamma_multiply(0.75),
             );
-            ui.painter().galley(
+            clipped_painter.galley(
                 Pos2::new(text_left, rect.min.y + 9.0),
                 title_galley,
                 text_color,
             );
-            ui.painter().galley(
-                Pos2::new(text_left, rect.min.y + 28.0),
+            clipped_painter.galley(
+                Pos2::new(text_left, rect.min.y + 29.0),
                 sub_galley,
-                text_color.gamma_multiply(0.72),
+                text_color.gamma_multiply(0.75),
             );
         }
 
-        resp.clicked()
+        resp.on_hover_text(format!("{title} — {subtitle}")).clicked()
     }
 
     fn render_sidebar_controls(&mut self, ui: &mut egui::Ui) {
@@ -1425,7 +1467,7 @@ impl PhotoResizerApp {
             }
         });
 
-        // ── 4. DIRECT VALIDATION CTA + CHECK-ONLY AUTO UPDATE ──
+        // ── 4. DIRECT VALIDATION CTA ──
         card(ui, &mut |ui| {
             if let Some(batch) = &self.running_batch {
                 if icon_button(
@@ -1451,20 +1493,6 @@ impl PhotoResizerApp {
             .clicked()
             {
                 self.trigger_execution();
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(2.0);
-            if ui
-                .checkbox(
-                    &mut self.auto_check_updates,
-                    self.translator.t("label-auto-check-updates"),
-                )
-                .changed()
-                && self.auto_check_updates
-            {
-                self.start_update_check();
             }
         });
     }
@@ -1595,12 +1623,60 @@ impl PhotoResizerApp {
             return;
         }
 
-        // Resizable-column live preview table with folder tree column
+        // Resizable-column live preview table with styled sortable headers & folder tree column
         let sel_map = self.selected_map();
         let folder_map = self.folder_map();
         let mut toggle_queue: Vec<(usize, bool)> = Vec::new();
-        let row_count = self.preview_rows.len();
+        let mut clicked_sort: Option<SortColumn> = None;
 
+        // Build sorted display index order (keeps deterministic collision names intact)
+        let mut display_indices: Vec<usize> = (0..self.preview_rows.len()).collect();
+        if let Some(col) = self.sort_column {
+            let asc = self.sort_asc;
+            display_indices.sort_by(|&a_idx, &b_idx| {
+                let a = &self.preview_rows[a_idx];
+                let b = &self.preview_rows[b_idx];
+                let ord = match col {
+                    SortColumn::Type => (a.media_kind == MediaKind::Video)
+                        .cmp(&(b.media_kind == MediaKind::Video)),
+                    SortColumn::Folder => {
+                        let fa = folder_map.get(&a.id).map(String::as_str).unwrap_or("");
+                        let fb = folder_map.get(&b.id).map(String::as_str).unwrap_or("");
+                        fa.to_lowercase().cmp(&fb.to_lowercase())
+                    }
+                    SortColumn::Current => a
+                        .original_name
+                        .to_lowercase()
+                        .cmp(&b.original_name.to_lowercase()),
+                    SortColumn::Target => a
+                        .resolved_target_name
+                        .to_lowercase()
+                        .cmp(&b.resolved_target_name.to_lowercase()),
+                    SortColumn::Source => a
+                        .resolved_time
+                        .source
+                        .badge()
+                        .cmp(b.resolved_time.source.badge()),
+                    SortColumn::Offset => {
+                        let oa = a
+                            .resolved_time
+                            .applied_offset
+                            .map(|o| o.seconds())
+                            .unwrap_or(i32::MIN);
+                        let ob = b
+                            .resolved_time
+                            .applied_offset
+                            .map(|o| o.seconds())
+                            .unwrap_or(i32::MIN);
+                        oa.cmp(&ob)
+                    }
+                    SortColumn::Status => status_sort_rank(a.status).cmp(&status_sort_rank(b.status)),
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+
+        let row_count = display_indices.len();
         let col_type = self.translator.t("col-type");
         let col_folder = self.translator.t("col-folder");
         let col_current = self.translator.t("col-current");
@@ -1609,47 +1685,51 @@ impl PhotoResizerApp {
         let col_offset = self.translator.t("col-offset");
         let col_status = self.translator.t("col-status");
 
+        let dark_mode = self.dark_mode;
+        let active_sort_col = self.sort_column;
+        let active_sort_asc = self.sort_asc;
+
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(30.0))
-            .column(Column::exact(48.0))
+            .column(Column::exact(58.0))
             .column(Column::initial(160.0).at_least(70.0).resizable(true).clip(true))
             .column(Column::initial(200.0).at_least(80.0).resizable(true).clip(true))
-            .column(Column::initial(215.0).at_least(80.0).resizable(true).clip(true))
-            .column(Column::initial(78.0).at_least(55.0).resizable(true))
-            .column(Column::initial(64.0).at_least(48.0).resizable(true))
-            .column(Column::remainder().at_least(85.0))
-            .header(24.0, |mut header| {
+            .column(Column::initial(220.0).at_least(80.0).resizable(true).clip(true))
+            .column(Column::initial(82.0).at_least(55.0).resizable(true))
+            .column(Column::initial(70.0).at_least(48.0).resizable(true))
+            .column(Column::remainder().at_least(90.0))
+            .header(28.0, |mut header| {
                 header.col(|ui| {
-                    ui.strong("✓");
+                    ui.label(RichText::new("✓").strong());
                 });
-                header.col(|ui| {
-                    ui.strong(&col_type);
-                });
-                header.col(|ui| {
-                    ui.strong(&col_folder);
-                });
-                header.col(|ui| {
-                    ui.strong(&col_current);
-                });
-                header.col(|ui| {
-                    ui.strong(&col_target);
-                });
-                header.col(|ui| {
-                    ui.strong(&col_source);
-                });
-                header.col(|ui| {
-                    ui.strong(&col_offset);
-                });
-                header.col(|ui| {
-                    ui.strong(&col_status);
-                });
+                for (label, col) in [
+                    (&col_type, SortColumn::Type),
+                    (&col_folder, SortColumn::Folder),
+                    (&col_current, SortColumn::Current),
+                    (&col_target, SortColumn::Target),
+                    (&col_source, SortColumn::Source),
+                    (&col_offset, SortColumn::Offset),
+                    (&col_status, SortColumn::Status),
+                ] {
+                    header.col(|ui| {
+                        if sortable_header_cell(
+                            ui,
+                            label,
+                            active_sort_col == Some(col),
+                            active_sort_asc,
+                            dark_mode,
+                        ) {
+                            clicked_sort = Some(col);
+                        }
+                    });
+                }
             })
             .body(|body| {
                 body.rows(26.0, row_count, |mut table_row| {
-                    let row = &self.preview_rows[table_row.index()];
+                    let row = &self.preview_rows[display_indices[table_row.index()]];
                     let mut checked = sel_map.get(&row.id).copied().unwrap_or(false);
                     let can_select = !matches!(row.status, PreviewStatus::Skipped(_));
                     let folder_str = folder_map
@@ -1784,6 +1864,14 @@ impl PhotoResizerApp {
         for (id, val) in toggle_queue {
             self.set_selected(id, val);
         }
+        if let Some(col) = clicked_sort {
+            if self.sort_column == Some(col) {
+                self.sort_asc = !self.sort_asc;
+            } else {
+                self.sort_column = Some(col);
+                self.sort_asc = true;
+            }
+        }
     }
 
     fn render_update_banner(&mut self, ui: &mut egui::Ui) {
@@ -1855,6 +1943,75 @@ impl PhotoResizerApp {
             }
             UpdateState::Downloading | UpdateState::ReadyToRestart { .. } => {}
         }
+    }
+}
+
+fn sortable_header_cell(
+    ui: &mut egui::Ui,
+    label: &str,
+    is_active: bool,
+    asc: bool,
+    dark: bool,
+) -> bool {
+    let available = ui.available_size();
+    let size = Vec2::new(available.x.max(24.0), 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let base_bg = if is_active {
+            if dark {
+                Color32::from_rgb(30, 58, 138)
+            } else {
+                Color32::from_rgb(219, 234, 254)
+            }
+        } else if resp.hovered() {
+            if dark {
+                Color32::from_rgb(51, 65, 85)
+            } else {
+                Color32::from_rgb(226, 232, 240)
+            }
+        } else if dark {
+            Color32::from_rgb(30, 41, 59)
+        } else {
+            Color32::from_rgb(241, 245, 249)
+        };
+
+        ui.painter().rect_filled(rect, CornerRadius::same(5), base_bg);
+
+        let text_color = if is_active {
+            if dark {
+                Color32::from_rgb(147, 197, 253)
+            } else {
+                Color32::from_rgb(29, 78, 216)
+            }
+        } else {
+            ui.visuals().text_color()
+        };
+
+        let display = if is_active {
+            format!("{label} {}", if asc { "▲" } else { "▼" })
+        } else {
+            label.to_string()
+        };
+
+        let clipped = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(5.0, 0.0)));
+        let galley = clipped.layout_no_wrap(display, egui::FontId::proportional(12.5), text_color);
+        clipped.galley(
+            Pos2::new(rect.min.x + 6.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+    }
+
+    resp.clicked()
+}
+
+fn status_sort_rank(status: PreviewStatus) -> u8 {
+    match status {
+        PreviewStatus::CollisionResolved => 0,
+        PreviewStatus::Rename => 1,
+        PreviewStatus::Unchanged => 2,
+        PreviewStatus::Skipped(_) => 3,
     }
 }
 

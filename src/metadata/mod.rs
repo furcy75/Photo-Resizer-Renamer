@@ -12,7 +12,7 @@ use jiff::Timestamp;
 
 use crate::wall_clock::{
     MediaKind, RawMediaTimestamp, WallClock, parse_exif_datetime, parse_filename_datetime,
-    parse_offset, parse_quicktime_creation_date,
+    parse_offset, parse_quicktime_creation_date, parse_subsec_ms,
 };
 
 /// Seconds between 1904-01-01T00:00:00Z (MP4/QuickTime epoch) and 1970-01-01T00:00:00Z (Unix epoch).
@@ -50,6 +50,7 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
         quicktime_offset_hint: None,
         mvhd_utc: None,
         filename_wall_clock,
+        subsec_ms: 0,
         mtime_utc,
     };
     let mut orientation: u16 = 1;
@@ -74,6 +75,12 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
                     raw.exif_offset_hint = exif_string(&exif_data, Tag::OffsetTimeOriginal)
                         .or_else(|| exif_string(&exif_data, Tag::OffsetTimeDigitized))
                         .and_then(|s| parse_offset(&s));
+
+                    if let Some(sub) = exif_string(&exif_data, Tag::SubSecTimeOriginal)
+                        .or_else(|| exif_string(&exif_data, Tag::SubSecTimeDigitized))
+                    {
+                        raw.subsec_ms = parse_subsec_ms(&sub);
+                    }
 
                     if let Some(orient_field) = exif_data.get_field(Tag::Orientation, In::PRIMARY) {
                         if let Some(val) = orient_field.value.get_uint(0) {
