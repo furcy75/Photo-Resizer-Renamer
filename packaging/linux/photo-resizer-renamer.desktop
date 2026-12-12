@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Photo Resizer & Renamer
+Comment=Offline photo resizer, compressor, and timezone-safe media renamer
+Exec=photo-resizer-renamer
+Icon=photo-resizer-renamer
+Categories=Graphics;Photography;Utility;
+Terminal=false

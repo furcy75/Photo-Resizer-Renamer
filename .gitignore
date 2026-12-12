@@ -1,0 +1,10 @@
+/target
+Cargo.lock
+*.exe
+*.AppImage
+*.tar.gz
+*.zip
+portable.mode
+config/
+.DS_Store
+Thumbs.db
