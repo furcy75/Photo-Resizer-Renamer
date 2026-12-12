@@ -57,9 +57,8 @@ filter-excl-mtime = Exclure mtime
 
 drop-hint = Glissez-déposez vos photos, vidéos ou dossiers ici, ou cliquez sur « Ajouter fichiers / dossier ».
 col-type = Type
-col-folder = Dossier
 col-current = Nom actuel
-col-target = Nom cible
+col-target = Chemin final
 col-source = Source
 col-offset = Offset
 col-status = Statut

@@ -57,9 +57,8 @@ filter-excl-mtime = Excluir mtime
 
 drop-hint = Arrastre fotos, vídeos o carpetas aquí, o haga clic en «Añadir archivos / carpeta».
 col-type = Tipo
-col-folder = Carpeta
 col-current = Nombre actual
-col-target = Nombre destino
+col-target = Ruta final
 col-source = Fuente
 col-offset = Offset
 col-status = Estado

@@ -57,9 +57,8 @@ filter-excl-mtime = Exclude mtime
 
 drop-hint = Drag and drop photos, videos, or folders here, or click "Add files / folder".
 col-type = Type
-col-folder = Folder
 col-current = Current name
-col-target = Target name
+col-target = Final path
 col-source = Source
 col-offset = Offset
 col-status = Status

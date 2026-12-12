@@ -57,9 +57,8 @@ filter-excl-mtime = Escludi mtime
 
 drop-hint = Trascina foto, video o cartelle qui, oppure clicca su «Aggiungi file / cartella».
 col-type = Tipo
-col-folder = Cartella
 col-current = Nome attuale
-col-target = Nome destinazione
+col-target = Percorso finale
 col-source = Fonte
 col-offset = Offset
 col-status = Stato

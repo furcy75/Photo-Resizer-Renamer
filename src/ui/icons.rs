@@ -20,6 +20,8 @@ pub enum IconKind {
     Stop,
     RenameTag,
     ResizeArrows,
+    Photo,
+    Video,
 }
 
 /// Paints a crisp 3:2 vector flag icon for the given language.
@@ -198,6 +200,42 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             painter.line_segment([p2, Pos2::new(p2.x, p2.y + 4.5)], s);
             painter.line_segment([p1, Pos2::new(p1.x + 4.5, p1.y)], s);
             painter.line_segment([p1, Pos2::new(p1.x, p1.y - 4.5)], s);
+        }
+        IconKind::Photo => {
+            // Picture frame with mountain & sun
+            let frame = Rect::from_center_size(c, Vec2::new(w * 0.86, h * 0.72));
+            painter.rect_stroke(frame, CornerRadius::same(2), Stroke::new(1.5, color), StrokeKind::Inside);
+            painter.circle_filled(
+                Pos2::new(frame.min.x + frame.width() * 0.28, frame.min.y + frame.height() * 0.32),
+                1.6,
+                color,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(frame.min.x + 2.0, frame.max.y - 2.0),
+                    Pos2::new(frame.min.x + frame.width() * 0.45, frame.min.y + frame.height() * 0.48),
+                    Pos2::new(frame.max.x - 2.0, frame.max.y - 2.0),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        IconKind::Video => {
+            // Camcorder / film body + lens triangle
+            let body = Rect::from_min_max(
+                Pos2::new(rect.min.x + w * 0.10, rect.min.y + h * 0.22),
+                Pos2::new(rect.min.x + w * 0.64, rect.max.y - h * 0.22),
+            );
+            painter.rect_filled(body, CornerRadius::same(2), color);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(body.max.x + 1.0, c.y),
+                    Pos2::new(rect.max.x - w * 0.08, rect.min.y + h * 0.24),
+                    Pos2::new(rect.max.x - w * 0.08, rect.max.y - h * 0.24),
+                ],
+                color,
+                Stroke::NONE,
+            ));
         }
     }
 }

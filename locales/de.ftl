@@ -57,9 +57,8 @@ filter-excl-mtime = mtime ausschließen
 
 drop-hint = Fotos, Videos oder Ordner hierher ziehen oder oben auf „Dateien / Ordner hinzufügen“ klicken.
 col-type = Typ
-col-folder = Ordner
 col-current = Aktueller Name
-col-target = Zielname
+col-target = Zielpfad
 col-source = Quelle
 col-offset = Offset
 col-status = Status

@@ -62,7 +62,6 @@ enum UpdateEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
     Type,
-    Folder,
     Current,
     Target,
     Source,
@@ -760,12 +759,12 @@ impl eframe::App for PhotoResizerApp {
                 self.render_update_banner(ui);
             });
 
-        // ── LEFT SIDEBAR ──
+        // ── LEFT SIDEBAR (generous width for comfortable reading) ──
         egui::SidePanel::left("controls_sidebar")
             .resizable(true)
-            .default_width(330.0)
-            .min_width(300.0)
-            .max_width(400.0)
+            .default_width(385.0)
+            .min_width(350.0)
+            .max_width(500.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1623,9 +1622,8 @@ impl PhotoResizerApp {
             return;
         }
 
-        // Resizable-column live preview table with styled sortable headers & folder tree column
+        // Resizable-column live preview table with styled sortable headers, type icons & final path
         let sel_map = self.selected_map();
-        let folder_map = self.folder_map();
         let mut toggle_queue: Vec<(usize, bool)> = Vec::new();
         let mut clicked_sort: Option<SortColumn> = None;
 
@@ -1639,19 +1637,15 @@ impl PhotoResizerApp {
                 let ord = match col {
                     SortColumn::Type => (a.media_kind == MediaKind::Video)
                         .cmp(&(b.media_kind == MediaKind::Video)),
-                    SortColumn::Folder => {
-                        let fa = folder_map.get(&a.id).map(String::as_str).unwrap_or("");
-                        let fb = folder_map.get(&b.id).map(String::as_str).unwrap_or("");
-                        fa.to_lowercase().cmp(&fb.to_lowercase())
-                    }
                     SortColumn::Current => a
                         .original_name
                         .to_lowercase()
                         .cmp(&b.original_name.to_lowercase()),
                     SortColumn::Target => a
-                        .resolved_target_name
+                        .resolved_target_path
+                        .to_string_lossy()
                         .to_lowercase()
-                        .cmp(&b.resolved_target_name.to_lowercase()),
+                        .cmp(&b.resolved_target_path.to_string_lossy().to_lowercase()),
                     SortColumn::Source => a
                         .resolved_time
                         .source
@@ -1678,7 +1672,6 @@ impl PhotoResizerApp {
 
         let row_count = display_indices.len();
         let col_type = self.translator.t("col-type");
-        let col_folder = self.translator.t("col-folder");
         let col_current = self.translator.t("col-current");
         let col_target = self.translator.t("col-target");
         let col_source = self.translator.t("col-source");
@@ -1694,10 +1687,9 @@ impl PhotoResizerApp {
             .resizable(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(30.0))
-            .column(Column::exact(58.0))
-            .column(Column::initial(160.0).at_least(70.0).resizable(true).clip(true))
+            .column(Column::exact(52.0))
             .column(Column::initial(200.0).at_least(80.0).resizable(true).clip(true))
-            .column(Column::initial(220.0).at_least(80.0).resizable(true).clip(true))
+            .column(Column::initial(340.0).at_least(120.0).resizable(true).clip(true))
             .column(Column::initial(82.0).at_least(55.0).resizable(true))
             .column(Column::initial(70.0).at_least(48.0).resizable(true))
             .column(Column::remainder().at_least(90.0))
@@ -1707,7 +1699,6 @@ impl PhotoResizerApp {
                 });
                 for (label, col) in [
                     (&col_type, SortColumn::Type),
-                    (&col_folder, SortColumn::Folder),
                     (&col_current, SortColumn::Current),
                     (&col_target, SortColumn::Target),
                     (&col_source, SortColumn::Source),
@@ -1732,10 +1723,7 @@ impl PhotoResizerApp {
                     let row = &self.preview_rows[display_indices[table_row.index()]];
                     let mut checked = sel_map.get(&row.id).copied().unwrap_or(false);
                     let can_select = !matches!(row.status, PreviewStatus::Skipped(_));
-                    let folder_str = folder_map
-                        .get(&row.id)
-                        .map(String::as_str)
-                        .unwrap_or(".");
+                    let final_path_str = row.resolved_target_path.display().to_string();
 
                     table_row.col(|ui| {
                         if ui
@@ -1747,35 +1735,32 @@ impl PhotoResizerApp {
                     });
 
                     table_row.col(|ui| {
-                        let (kind_txt, kind_bg) = match row.media_kind {
-                            MediaKind::Image => ("IMG", Color32::from_rgb(37, 99, 235)),
-                            MediaKind::Video => ("VID", Color32::from_rgb(147, 51, 234)),
+                        let (icon, kind_bg, tooltip) = match row.media_kind {
+                            MediaKind::Image => {
+                                (IconKind::Photo, Color32::from_rgb(37, 99, 235), "Photo")
+                            }
+                            MediaKind::Video => {
+                                (IconKind::Video, Color32::from_rgb(147, 51, 234), "Vidéo")
+                            }
                         };
-                        pill_badge(
-                            ui,
-                            kind_txt,
-                            if checked {
-                                kind_bg
-                            } else {
-                                kind_bg.gamma_multiply(0.35)
-                            },
-                            Color32::WHITE,
-                        );
-                    });
-
-                    table_row.col(|ui| {
-                        let folder_color = if self.dark_mode {
-                            Color32::from_rgb(148, 163, 184)
+                        let bg = if checked {
+                            kind_bg
                         } else {
-                            Color32::from_rgb(71, 85, 105)
+                            kind_bg.gamma_multiply(0.35)
                         };
-                        let txt = RichText::new(folder_str).color(if checked {
-                            folder_color
-                        } else {
-                            folder_color.gamma_multiply(0.5)
-                        });
-                        ui.label(txt)
-                            .on_hover_text(row.target_dir.display().to_string());
+                        let (badge_rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(26.0, 20.0), Sense::hover());
+                        if ui.is_rect_visible(badge_rect) {
+                            ui.painter()
+                                .rect_filled(badge_rect, CornerRadius::same(5), bg);
+                            paint_icon(
+                                ui.painter(),
+                                badge_rect.shrink2(Vec2::new(4.0, 2.5)),
+                                icon,
+                                Color32::WHITE,
+                            );
+                        }
+                        resp.on_hover_text(tooltip);
                     });
 
                     table_row.col(|ui| {
@@ -1787,29 +1772,26 @@ impl PhotoResizerApp {
                     table_row.col(|ui| {
                         if !checked {
                             ui.label(
-                                RichText::new(&row.resolved_target_name)
+                                RichText::new(&final_path_str)
                                     .monospace()
                                     .weak()
                                     .strikethrough(),
-                            );
+                            )
+                            .on_hover_text(&final_path_str);
                         } else if row.status == PreviewStatus::CollisionResolved {
                             ui.label(
-                                RichText::new(&row.resolved_target_name)
+                                RichText::new(&final_path_str)
                                     .monospace()
                                     .color(Color32::from_rgb(239, 68, 68))
                                     .strong(),
                             )
                             .on_hover_text(format!(
-                                "{} → {}",
-                                row.base_target_name, row.resolved_target_name
+                                "{} → {}\n{}",
+                                row.base_target_name, row.resolved_target_name, final_path_str
                             ));
                         } else {
-                            ui.label(
-                                RichText::new(&row.resolved_target_name)
-                                    .monospace()
-                                    .strong(),
-                            )
-                            .on_hover_text(&row.resolved_target_name);
+                            ui.label(RichText::new(&final_path_str).monospace().strong())
+                                .on_hover_text(&final_path_str);
                         }
                     });
 
