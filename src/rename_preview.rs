@@ -19,9 +19,11 @@ pub enum RenamePreset {
     /// Default: `IMG_YYYYMMDD_HHMMSS` (e.g. `IMG_20260714_184205.jpg`).
     #[default]
     CameraImg,
+    /// Google Pixel style: `PXL_YYYYMMDD_HHMMSS` (e.g. `PXL_20260714_184205.jpg`).
+    PixelPxl,
     /// Compact without prefix: `YYYYMMDD_HHMMSS` (e.g. `20260714_184205.jpg`).
     Compact,
-    /// Readable without forced counter: `YYYY-MM-DD_HH-MM-SS` (e.g. `2026-07-14_18-42-05.jpg`).
+    /// Readable without forced counter: `YYYY_MM_DD_HH_MM_SS` (e.g. `2026_07_14_18_42_05.jpg`).
     /// Collision suffix (`_1`, `_2`…) is only added when a real collision occurs.
     Readable,
 }
@@ -129,6 +131,7 @@ pub fn build_rename_preview(
         let ext = normalize_extension(&input.output_extension);
         let base_name = match preset {
             RenamePreset::CameraImg => format_with_ext(&format!("IMG_{}", wc.format_compact()), &ext),
+            RenamePreset::PixelPxl => format_with_ext(&format!("PXL_{}", wc.format_compact()), &ext),
             RenamePreset::Compact => format_with_ext(&wc.format_compact(), &ext),
             RenamePreset::Readable => format_with_ext(&wc.format_readable(), &ext),
         };
@@ -339,6 +342,7 @@ fn split_stem_ext(filename: &str) -> (&str, &str) {
 pub fn format_stem_for_preset(wc: WallClock, preset: RenamePreset) -> String {
     match preset {
         RenamePreset::CameraImg => format!("IMG_{}", wc.format_compact()),
+        RenamePreset::PixelPxl => format!("PXL_{}", wc.format_compact()),
         RenamePreset::Compact => wc.format_compact(),
         RenamePreset::Readable => wc.format_readable(),
     }
@@ -413,6 +417,11 @@ mod tests {
         let rows_compact = build_rename_preview(&inputs, RenamePreset::Compact, &cfg);
         assert_eq!(rows_compact[0].resolved_target_name, "20260714_184205.jpg");
         assert_eq!(rows_compact[1].resolved_target_name, "20260714_184212.mp4");
+
+        // Toggle to Pixel (PXL_) without re-reading any files
+        let rows_pxl = build_rename_preview(&inputs, RenamePreset::PixelPxl, &cfg);
+        assert_eq!(rows_pxl[0].resolved_target_name, "PXL_20260714_184205.jpg");
+        assert_eq!(rows_pxl[1].resolved_target_name, "PXL_20260714_184212.mp4");
     }
 
     #[test]

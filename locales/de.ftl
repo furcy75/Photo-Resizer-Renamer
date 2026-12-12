@@ -1,5 +1,4 @@
 app-title = Photo Resizer & Renamer
-mode-portable = Portabel
 
 btn-add-files = Dateien hinzufügen
 btn-add-folder = Ordner hinzufügen
@@ -7,13 +6,17 @@ btn-clear = Leeren
 btn-sponsor = Unterstützen
 btn-check-updates = Updates
 btn-open-release = Release öffnen
-btn-run-dry = Simulation starten
 btn-run-apply = Bestätigen & starten
 btn-cancel = Abbrechen
 btn-choose-output = Zielordner…
 
+section-operations = Aktive Vorgänge
+op-active = AN
+op-inactive = AUS
+
 section-presets = Umbenennung
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSS)
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 
@@ -43,7 +46,6 @@ label-mvhd-local = MP4/MOV-Videos bereits in Ortszeit
 label-photo-shift = Versatz Fotos ohne Offset (± Std.)
 label-video-shift = Versatz Videos (± Std.)
 
-label-dry-run = Simulationsmodus (keine Schreibvorgänge)
 label-auto-check-updates = Automatisch nach neuer Version suchen
 
 filter-all = Alle auswählen
@@ -56,6 +58,7 @@ filter-excl-mtime = mtime ausschließen
 
 drop-hint = Fotos, Videos oder Ordner hierher ziehen oder oben auf „Dateien / Ordner hinzufügen“ klicken.
 col-type = Typ
+col-folder = Ordner
 col-current = Aktueller Name
 col-target = Zielname
 col-source = Quelle

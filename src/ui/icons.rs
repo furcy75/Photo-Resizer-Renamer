@@ -15,10 +15,11 @@ pub enum IconKind {
     Folder,
     Trash,
     Play,
-    Eye,
     Sun,
     Moon,
     Stop,
+    RenameTag,
+    ResizeArrows,
 }
 
 /// Paints a crisp 3:2 vector flag icon for the given language.
@@ -159,10 +160,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 Stroke::NONE,
             ));
         }
-        IconKind::Eye => {
-            painter.circle_stroke(c, w * 0.36, s);
-            painter.circle_filled(c, w * 0.16, color);
-        }
         IconKind::Sun => {
             painter.circle_filled(c, w * 0.22, color);
             for i in 0..8 {
@@ -182,6 +179,25 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
         }
         IconKind::Stop => {
             painter.rect_filled(rect.shrink(w * 0.24), CornerRadius::same(2), color);
+        }
+        IconKind::RenameTag => {
+            // Stylized label/tag + pencil stroke
+            let box_r = Rect::from_center_size(c, Vec2::new(w * 0.82, h * 0.56));
+            painter.rect_stroke(box_r, CornerRadius::same(3), s, StrokeKind::Inside);
+            painter.line_segment(
+                [Pos2::new(box_r.min.x + 3.5, c.y), Pos2::new(box_r.max.x - 3.5, c.y)],
+                s,
+            );
+        }
+        IconKind::ResizeArrows => {
+            // Diagonal double-headed resize arrows
+            let p1 = Pos2::new(rect.min.x + w * 0.18, rect.max.y - h * 0.18);
+            let p2 = Pos2::new(rect.max.x - w * 0.18, rect.min.y + h * 0.18);
+            painter.line_segment([p1, p2], s);
+            painter.line_segment([p2, Pos2::new(p2.x - 4.5, p2.y)], s);
+            painter.line_segment([p2, Pos2::new(p2.x, p2.y + 4.5)], s);
+            painter.line_segment([p1, Pos2::new(p1.x + 4.5, p1.y)], s);
+            painter.line_segment([p1, Pos2::new(p1.x, p1.y - 4.5)], s);
         }
     }
 }

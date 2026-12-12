@@ -1,5 +1,4 @@
 app-title = Photo Resizer & Renamer
-mode-portable = Portable
 
 btn-add-files = Add files
 btn-add-folder = Add folder
@@ -7,13 +6,17 @@ btn-clear = Clear
 btn-sponsor = Sponsor
 btn-check-updates = Updates
 btn-open-release = Open release
-btn-run-dry = Run simulation
 btn-run-apply = Apply changes
 btn-cancel = Cancel
 btn-choose-output = Output folder…
 
+section-operations = Operations to apply
+op-active = ON
+op-inactive = OFF
+
 section-presets = Renaming
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSS)
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 
@@ -43,7 +46,6 @@ label-mvhd-local = MP4/MOV videos already in local time
 label-photo-shift = Shift photos without offset (± h)
 label-video-shift = Shift videos (± h)
 
-label-dry-run = Dry-run mode (zero writes)
 label-auto-check-updates = Automatically check for new versions
 
 filter-all = Select all
@@ -56,6 +58,7 @@ filter-excl-mtime = Exclude mtime
 
 drop-hint = Drag and drop photos, videos, or folders here, or click "Add files / folder".
 col-type = Type
+col-folder = Folder
 col-current = Current name
 col-target = Target name
 col-source = Source

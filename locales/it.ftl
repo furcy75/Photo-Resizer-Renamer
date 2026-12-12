@@ -1,5 +1,4 @@
 app-title = Photo Resizer & Renamer
-mode-portable = Portatile
 
 btn-add-files = Aggiungi file
 btn-add-folder = Aggiungi cartella
@@ -7,13 +6,17 @@ btn-clear = Svuota
 btn-sponsor = Sponsorizza
 btn-check-updates = Aggiornamenti
 btn-open-release = Apri release
-btn-run-dry = Avvia simulazione
 btn-run-apply = Conferma e avvia
 btn-cancel = Annulla
 btn-choose-output = Cartella di uscita…
 
+section-operations = Operazioni da applicare
+op-active = ATTIVO
+op-inactive = SPENTO
+
 section-presets = Rinomina
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSS)
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 
@@ -43,7 +46,6 @@ label-mvhd-local = Video MP4/MOV già in ora locale
 label-photo-shift = Scostamento foto senza offset (± h)
 label-video-shift = Scostamento video (± h)
 
-label-dry-run = Modalità simulazione (nessuna scrittura)
 label-auto-check-updates = Verifica automaticamente nuove versioni
 
 filter-all = Seleziona tutto
@@ -56,6 +58,7 @@ filter-excl-mtime = Escludi mtime
 
 drop-hint = Trascina foto, video o cartelle qui, oppure clicca su «Aggiungi file / cartella».
 col-type = Tipo
+col-folder = Cartella
 col-current = Nome attuale
 col-target = Nome destinazione
 col-source = Fonte

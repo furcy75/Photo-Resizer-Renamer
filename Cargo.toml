@@ -1,6 +1,6 @@
 [package]
 name = "photo-resizer-renamer"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Offline photo resizer, compressor, and timezone-safe media renamer (Windows & Linux)"
@@ -19,6 +19,7 @@ avif = []
 [dependencies]
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
+egui_extras = "0.31"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff", "gif"] }
 fast_image_resize = { version = "5.1", features = ["image"] }
 kamadak-exif = "0.6"
