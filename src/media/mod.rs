@@ -6,6 +6,8 @@
 //! - Videos: MP4, MOV, MKV, AVI, WebM (rename only, never re-encoded)
 //! - Excluded: PDF (redirect to ExifCleaner), SVG (skipped with reason), Camera RAW (out of v1)
 
+pub mod pipeline;
+
 use std::path::Path;
 
 use crate::rename_preview::SkipReason;

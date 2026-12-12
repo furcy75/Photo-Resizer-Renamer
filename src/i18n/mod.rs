@@ -200,10 +200,10 @@ mod tests {
     #[test]
     fn live_language_switch_updates_translations() {
         let mut tr = Translator::new(Language::Fr);
-        assert_eq!(tr.t("btn-sponsor"), "♥ Soutenir");
+        assert_eq!(tr.t("btn-sponsor"), "Soutenir");
         tr.set_language(Language::En);
-        assert_eq!(tr.t("btn-sponsor"), "♥ Sponsor");
+        assert_eq!(tr.t("btn-sponsor"), "Sponsor");
         tr.set_language(Language::De);
-        assert_eq!(tr.t("btn-sponsor"), "♥ Unterstützen");
+        assert_eq!(tr.t("btn-sponsor"), "Unterstützen");
     }
 }

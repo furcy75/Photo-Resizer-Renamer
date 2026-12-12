@@ -1,50 +1,83 @@
 app-title = Photo Resizer & Renamer
-mode-portable = Mode portable actif
-mode-standard = Mode standard
+mode-portable = Portable
+mode-standard = Standard
 
 btn-add-files = Ajouter fichiers
 btn-add-folder = Ajouter dossier
-btn-clear = Vider la liste
-btn-sponsor = ♥ Soutenir
-btn-check-updates = Vérifier les mises à jour
+btn-clear = Vider
+btn-sponsor = Soutenir
+btn-check-updates = Mises à jour
 btn-install-update = Mettre à jour maintenant
 btn-open-release = Ouvrir la release
-btn-run-dry = Simuler (dry-run)
-btn-run-apply = Exécuter
+btn-run-dry = Simuler
+btn-run-apply = Lancer le traitement
+btn-cancel = Annuler
+btn-choose-output = Dossier de sortie…
 
-section-presets = Préréglage de renommage
-preset-camera-img = Appareil (IMG_YYYYMMDD_HHMMSS)
-preset-compact = Sans IMG_ (YYYYMMDD_HHMMSS)
-preset-readable = Lisible (YYYY-MM-DD_HH-MM-SS_001)
+section-global-preset = Préréglage rapide
+global-sort = Tri dossier
+global-web = Web (1920px WebP)
+global-share = Partage (1600px JPEG)
+global-custom = Personnalisé
 
-section-timezone = Heure locale du lieu de prise de vue
-label-travel-tz = Fuseau du voyage (repli)
+section-presets = Renommage
+label-enable-rename = Renommer les fichiers
+preset-camera-img = IMG_YYYYMMDD_HHMMSS
+preset-compact = YYYYMMDD_HHMMSS
+preset-readable = YYYY-MM-DD_HH-MM-SS
+
+section-resize = Redimensionnement & Compression
+resize-none = Aucun redimensionnement
+resize-max-side = Côté max (px)
+resize-percentage = Pourcentage (%)
+resize-fit-box = Boîte L × H (px)
+label-no-upscale = Ne pas agrandir
+label-format = Format
+format-original = Identique
+label-quality = Qualité JPEG
+label-preserve-mtime = Conserver la date du fichier (mtime)
+label-keep-if-larger = Garder l'original si plus léger
+
+section-destination = Destination
+dest-in-place = Sur place (écrasement)
+dest-folder = Dossier de sortie séparé
+
+toggle-manual-time = Édition manuelle de l'heure / fuseau
+label-travel-tz = Fuseau du voyage
 label-mvhd-local = Vidéos MP4/MOV déjà en heure locale
 label-photo-shift = Décalage photos sans offset (± h)
 label-video-shift = Décalage vidéos (± h)
-label-dry-run = Mode simulation (zéro écriture disque)
-label-language = Langue
-label-auto-check-updates = Vérifier les mises à jour au démarrage (opt-in)
 
-drop-hint = Glissez-déposez des photos, vidéos ou dossiers ici, ou utilisez les boutons ci-dessus.
+label-dry-run = Mode simulation (zéro écriture)
+label-auto-check-updates = Vérifier les mises à jour au démarrage
+
+filter-all = Tout cocher
+filter-none = Tout décocher
+filter-excl-videos = Exclure vidéos
+filter-excl-photos = Exclure photos
+filter-excl-collisions = Exclure collisions
+filter-excl-unchanged = Exclure inchangés
+filter-excl-mtime = Exclure mtime
+
+drop-hint = Glissez-déposez vos photos, vidéos ou dossiers ici, ou cliquez sur « Ajouter fichiers / dossier ».
 col-type = Type
 col-current = Nom actuel
 col-target = Nom cible
-col-source = Source date
+col-source = Source
 col-offset = Offset
 col-status = Statut
 
-status-rename = Renommer
+status-rename = À traiter
 status-unchanged = Inchangé
-status-collision = Collision résolue
+status-collision = Collision
 status-skipped = Ignoré
+status-excluded = Exclu
 
-update-idle = Vérification des mises à jour désactivée par défaut.
-update-checking = Vérification en cours sur GitHub Releases…
-update-up-to-date = Vous utilisez déjà la dernière version (v{ $version }).
-update-available = Nouvelle version disponible : v{ $version } (actuelle : v{ $current }).
-update-downloading = Téléchargement et vérification SHA-256 en cours…
-update-ready = Mise à jour prête et vérifiée (SHA-256 OK). Redémarrage requis.
-update-error = Échec de la vérification : { $error }
+update-checking = Vérification sur GitHub Releases…
+update-up-to-date = À jour (v{ $version }).
+update-available = Version v{ $version } disponible (actuelle : v{ $current }).
+update-downloading = Téléchargement et contrôle SHA-256…
+update-ready = Mise à jour vérifiée (SHA-256 OK). Redémarrage requis.
+update-error = Échec : { $error }
 
-summary-counts = { $total } fichiers · { $renames } à renommer · { $collisions } collisions · { $unchanged } inchangés · { $skipped } ignorés
+summary-counts = { $selected }/{ $total } sélectionnés · { $renames } à traiter · { $collisions } collisions · { $unchanged } inchangés

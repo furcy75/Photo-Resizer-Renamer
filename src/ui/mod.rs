@@ -1,26 +1,40 @@
-//! `eframe` / `egui` desktop UI with live 5-language switching, Sponsor button,
-//! opt-in GitHub Releases updater (with automatic SHA-256 verified update), and live rename preview.
+//! Modern `eframe` / `egui` desktop UI with:
+//! - Custom vector icons and painted country flags for all 5 languages
+//! - Full-width pinned top navigation bar (fullscreen-safe)
+//! - Complete renaming + image resizing/compression controls & presets
+//! - Per-file include/exclude checkboxes + quick-exclude buttons
+//! - Collapsible manual time/timezone editing (hidden by default)
+//! - Sponsor button and SHA-256 verified GitHub Releases updater
 
-use std::collections::HashSet;
+pub mod icons;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
-use egui::{Color32, RichText};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use walkdir::WalkDir;
 
 use crate::config::StoragePaths;
 use crate::i18n::{Language, Translator};
+use crate::media::pipeline::{
+    BatchExecutionReport, BatchItemPlan, GlobalPreset, ImageProcessConfig, OutputFormat,
+    ResizeMode, execute_batch,
+};
 use crate::media::{ClassifiedMedia, classify_extension};
-use crate::metadata::read_raw_timestamp;
+use crate::metadata::read_metadata;
 use crate::rename_preview::{
     PreviewInput, PreviewRow, PreviewStatus, RenamePreset, build_rename_preview,
     plan_atomic_renames,
 };
+use crate::ui::icons::{IconKind, icon_button, paint_flag, paint_icon, pill_badge};
 use crate::updater::{
     CURRENT_VERSION, DistributionKind, RELEASES_PAGE_URL, ReleaseInfo, SPONSOR_URL,
     UpdateCheckOutcome, UpdateState, check_latest_release, download_and_verify_update,
 };
-use crate::wall_clock::{MediaKind, TimeResolutionConfig, TravelTimeZone, format_offset};
+use crate::wall_clock::{DateSource, MediaKind, TimeResolutionConfig, TravelTimeZone, format_offset};
 
 const TRAVEL_TZ_CHOICES: [&str; 8] = [
     "UTC",
@@ -38,46 +52,102 @@ enum UpdateEvent {
     DownloadFinished(Result<PathBuf, String>),
 }
 
+struct LoadedItem {
+    input: PreviewInput,
+    orientation: u16,
+    selected: bool,
+}
+
+struct RunningBatch {
+    total: usize,
+    done: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<BatchExecutionReport>,
+}
+
 pub struct PhotoResizerApp {
     pub storage: StoragePaths,
     pub dist: DistributionKind,
     pub translator: Translator,
+    pub dark_mode: bool,
+
+    // Workflow settings
+    pub global_preset: GlobalPreset,
+    pub enable_rename: bool,
     pub rename_preset: RenamePreset,
+    pub image_config: ImageProcessConfig,
+    pub in_place: bool,
+    pub output_dir: Option<PathBuf>,
+
+    // Manual time editing (hidden unless user opts in)
+    pub manual_time_edit: bool,
     pub time_config: TimeResolutionConfig,
     pub travel_tz_choice: String,
+
+    // Execution & update options
     pub dry_run: bool,
     pub auto_check_updates: bool,
     pub update_state: UpdateState,
     update_rx: Option<Receiver<UpdateEvent>>,
-    inputs: Vec<PreviewInput>,
+
+    // Loaded media state
+    items: Vec<LoadedItem>,
     seen_canonical: HashSet<PathBuf>,
     next_id: usize,
     preview_rows: Vec<PreviewRow>,
     preview_dirty: bool,
-    last_action_message: Option<String>,
+
+    // Background execution
+    running_batch: Option<RunningBatch>,
+    last_action_message: Option<(String, bool)>,
 }
 
 impl PhotoResizerApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>, storage: StoragePaths) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, storage: StoragePaths) -> Self {
+        let dark_mode = cc.egui_ctx.style().visuals.dark_mode;
+        apply_modern_style(&cc.egui_ctx, dark_mode);
+
         let dist = DistributionKind::detect(storage.portable);
         let lang = Language::detect_os();
+        let (image_config, rename_preset) =
+            ImageProcessConfig::apply_global_preset(GlobalPreset::SortFolder);
+
         Self {
             storage,
             dist,
             translator: Translator::new(lang),
-            rename_preset: RenamePreset::default(),
+            dark_mode,
+            global_preset: GlobalPreset::SortFolder,
+            enable_rename: true,
+            rename_preset,
+            image_config,
+            in_place: true,
+            output_dir: None,
+            manual_time_edit: false,
             time_config: TimeResolutionConfig::default(),
             travel_tz_choice: "UTC".to_string(),
-            dry_run: true,
+            dry_run: false,
             auto_check_updates: false,
             update_state: UpdateState::Idle,
             update_rx: None,
-            inputs: Vec::new(),
+            items: Vec::new(),
             seen_canonical: HashSet::new(),
             next_id: 1,
             preview_rows: Vec::new(),
             preview_dirty: false,
+            running_batch: None,
             last_action_message: None,
+        }
+    }
+
+    fn apply_global_preset(&mut self, preset: GlobalPreset) {
+        self.global_preset = preset;
+        if preset != GlobalPreset::Custom {
+            let (img_cfg, ren_preset) = ImageProcessConfig::apply_global_preset(preset);
+            self.image_config = img_cfg;
+            self.rename_preset = ren_preset;
+            self.enable_rename = true;
+            self.preview_dirty = true;
         }
     }
 
@@ -114,34 +184,74 @@ impl PhotoResizerApp {
         });
     }
 
-    fn poll_update_events(&mut self) {
-        let Some(rx) = &self.update_rx else {
-            return;
-        };
-        if let Ok(event) = rx.try_recv() {
-            match event {
-                UpdateEvent::CheckFinished(Ok(UpdateCheckOutcome::UpToDate { current })) => {
-                    self.update_state = UpdateState::UpToDate { version: current };
+    fn poll_background_tasks(&mut self) {
+        if let Some(rx) = &self.update_rx {
+            if let Ok(event) = rx.try_recv() {
+                match event {
+                    UpdateEvent::CheckFinished(Ok(UpdateCheckOutcome::UpToDate { current })) => {
+                        self.update_state = UpdateState::UpToDate { version: current };
+                    }
+                    UpdateEvent::CheckFinished(Ok(UpdateCheckOutcome::UpdateAvailable {
+                        release,
+                        ..
+                    })) => {
+                        self.update_state = UpdateState::Available { release };
+                    }
+                    UpdateEvent::CheckFinished(Err(err)) => {
+                        self.update_state = UpdateState::Error(err);
+                    }
+                    UpdateEvent::DownloadFinished(Ok(path)) => {
+                        self.update_state = UpdateState::ReadyToRestart {
+                            downloaded_path: path,
+                        };
+                    }
+                    UpdateEvent::DownloadFinished(Err(err)) => {
+                        self.update_state = UpdateState::Error(err);
+                    }
                 }
-                UpdateEvent::CheckFinished(Ok(UpdateCheckOutcome::UpdateAvailable {
-                    release,
-                    ..
-                })) => {
-                    self.update_state = UpdateState::Available { release };
-                }
-                UpdateEvent::CheckFinished(Err(err)) => {
-                    self.update_state = UpdateState::Error(err);
-                }
-                UpdateEvent::DownloadFinished(Ok(path)) => {
-                    self.update_state = UpdateState::ReadyToRestart {
-                        downloaded_path: path,
-                    };
-                }
-                UpdateEvent::DownloadFinished(Err(err)) => {
-                    self.update_state = UpdateState::Error(err);
+                self.update_rx = None;
+            }
+        }
+
+        if let Some(batch) = &self.running_batch {
+            if let Ok(report) = batch.rx.try_recv() {
+                let savings = if report.bytes_before > 0 && report.bytes_after < report.bytes_before
+                {
+                    let saved = report.bytes_before - report.bytes_after;
+                    let pct = (saved as f64 / report.bytes_before as f64) * 100.0;
+                    format!(
+                        " · {} -> {} (-{pct:.1}%)",
+                        format_bytes(report.bytes_before),
+                        format_bytes(report.bytes_after)
+                    )
+                } else {
+                    String::new()
+                };
+
+                let is_err = report.error_count > 0;
+                let msg = if report.cancelled {
+                    format!("Annulé : {} traité(s){savings}", report.ok_count)
+                } else if is_err {
+                    format!(
+                        "{} OK, {} erreur(s) : {}",
+                        report.ok_count,
+                        report.error_count,
+                        report.errors.first().cloned().unwrap_or_default()
+                    )
+                } else {
+                    format!("Terminé : {} fichier(s) traité(s){savings}", report.ok_count)
+                };
+
+                self.last_action_message = Some((msg, is_err));
+                self.running_batch = None;
+
+                if !is_err && !report.cancelled && self.in_place {
+                    // Refresh list after successful in-place run so user doesn't re-run stale paths
+                    self.items.clear();
+                    self.seen_canonical.clear();
+                    self.preview_rows.clear();
                 }
             }
-            self.update_rx = None;
         }
     }
 
@@ -178,12 +288,12 @@ impl PhotoResizerApp {
             ClassifiedMedia::Unsupported => return,
         };
 
-        let raw_timestamp = read_raw_timestamp(path, media_kind);
+        let meta = read_metadata(path, media_kind);
         let target_dir = path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let output_extension = path
+        let orig_ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
@@ -192,68 +302,271 @@ impl PhotoResizerApp {
         let id = self.next_id;
         self.next_id += 1;
 
-        self.inputs.push(PreviewInput {
-            id,
-            source_path: path.to_path_buf(),
-            target_dir,
-            output_extension,
-            raw_timestamp,
-            pre_skip,
+        self.items.push(LoadedItem {
+            input: PreviewInput {
+                id,
+                source_path: path.to_path_buf(),
+                target_dir,
+                output_extension: orig_ext,
+                raw_timestamp: meta.raw_timestamp,
+                pre_skip,
+            },
+            orientation: meta.orientation,
+            selected: pre_skip.is_none(),
         });
     }
 
     fn refresh_preview_if_needed(&mut self) {
-        if self.preview_dirty {
-            self.preview_rows =
-                build_rename_preview(&self.inputs, self.rename_preset, &self.time_config);
-            self.preview_dirty = false;
+        if !self.preview_dirty {
+            return;
+        }
+
+        let effective_time_cfg = if self.manual_time_edit {
+            self.time_config.clone()
+        } else {
+            TimeResolutionConfig::default()
+        };
+
+        let mut prepared_inputs: Vec<PreviewInput> = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            let mut inp = item.input.clone();
+
+            // Target directory: separate output folder or in-place
+            if !self.in_place {
+                if let Some(out_dir) = &self.output_dir {
+                    inp.target_dir = out_dir.clone();
+                }
+            } else {
+                inp.target_dir = inp
+                    .source_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+            }
+
+            // Target extension: apply output format override for images only (never videos)
+            if inp.raw_timestamp.media_kind == MediaKind::Image {
+                if let Some(ext_override) = self.image_config.output_format.extension_override() {
+                    inp.output_extension = ext_override.to_string();
+                }
+            }
+
+            prepared_inputs.push(inp);
+        }
+
+        let mut rows =
+            build_rename_preview(&prepared_inputs, self.rename_preset, &effective_time_cfg);
+
+        // If user disabled renaming (resize-only mode), keep original file stem with target extension
+        if !self.enable_rename {
+            for row in &mut rows {
+                if matches!(row.status, PreviewStatus::Skipped(_)) {
+                    continue;
+                }
+                let orig_stem = row
+                    .source_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| row.original_name.clone());
+                let ext = if row.media_kind == MediaKind::Image {
+                    self.image_config
+                        .output_format
+                        .extension_override()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            row.source_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    row.source_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default()
+                };
+                let target_name = if ext.is_empty() {
+                    orig_stem
+                } else {
+                    format!("{orig_stem}.{ext}")
+                };
+                row.base_target_name = target_name.clone();
+                row.resolved_target_name = target_name.clone();
+                row.resolved_target_path = row.target_dir.join(&target_name);
+                row.status = if row.source_path == row.resolved_target_path
+                    && !self.image_config.is_transform_active()
+                {
+                    PreviewStatus::Unchanged
+                } else {
+                    PreviewStatus::Rename
+                };
+            }
+        }
+
+        self.preview_rows = rows;
+        self.preview_dirty = false;
+    }
+
+    fn selected_map(&self) -> HashMap<usize, bool> {
+        self.items.iter().map(|i| (i.input.id, i.selected)).collect()
+    }
+
+    fn set_selected(&mut self, id: usize, value: bool) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.input.id == id) {
+            item.selected = value;
         }
     }
 
-    fn execute_batch(&mut self) {
+    fn quick_exclude_videos(&mut self) {
+        for item in &mut self.items {
+            if item.input.raw_timestamp.media_kind == MediaKind::Video {
+                item.selected = false;
+            }
+        }
+    }
+
+    fn quick_exclude_photos(&mut self) {
+        for item in &mut self.items {
+            if item.input.raw_timestamp.media_kind == MediaKind::Image {
+                item.selected = false;
+            }
+        }
+    }
+
+    fn quick_exclude_collisions(&mut self) {
+        let collision_ids: HashSet<usize> = self
+            .preview_rows
+            .iter()
+            .filter(|r| r.status == PreviewStatus::CollisionResolved)
+            .map(|r| r.id)
+            .collect();
+        for item in &mut self.items {
+            if collision_ids.contains(&item.input.id) {
+                item.selected = false;
+            }
+        }
+    }
+
+    fn quick_exclude_unchanged(&mut self) {
+        let unchanged_ids: HashSet<usize> = self
+            .preview_rows
+            .iter()
+            .filter(|r| r.status == PreviewStatus::Unchanged)
+            .map(|r| r.id)
+            .collect();
+        for item in &mut self.items {
+            if unchanged_ids.contains(&item.input.id) {
+                item.selected = false;
+            }
+        }
+    }
+
+    fn quick_exclude_mtime(&mut self) {
+        let mtime_ids: HashSet<usize> = self
+            .preview_rows
+            .iter()
+            .filter(|r| r.resolved_time.source == DateSource::Mtime)
+            .map(|r| r.id)
+            .collect();
+        for item in &mut self.items {
+            if mtime_ids.contains(&item.input.id) {
+                item.selected = false;
+            }
+        }
+    }
+
+    fn trigger_execution(&mut self) {
+        if self.running_batch.is_some() {
+            return;
+        }
         self.refresh_preview_if_needed();
-        if self.dry_run {
-            let steps = plan_atomic_renames(&self.preview_rows);
-            self.last_action_message = Some(format!(
-                "Dry-run: {} opérations planifiées (0 écriture disque).",
-                steps.len()
+
+        if !self.in_place && self.output_dir.is_none() {
+            self.last_action_message = Some((
+                "Choisissez un dossier de sortie ou passez en mode « Sur place ».".to_string(),
+                true,
             ));
             return;
         }
 
-        let steps = plan_atomic_renames(&self.preview_rows);
-        let mut ok_count = 0usize;
-        let mut errors = Vec::new();
-        for step in &steps {
-            match std::fs::rename(&step.from, &step.to) {
-                Ok(()) => ok_count += 1,
-                Err(e) => errors.push(format!("{} -> {}: {e}", step.from.display(), step.to.display())),
-            }
+        let sel_map = self.selected_map();
+        let orient_map: HashMap<usize, u16> = self
+            .items
+            .iter()
+            .map(|i| (i.input.id, i.orientation))
+            .collect();
+
+        let plans: Vec<BatchItemPlan> = self
+            .preview_rows
+            .iter()
+            .filter(|r| sel_map.get(&r.id).copied().unwrap_or(false))
+            .filter(|r| !matches!(r.status, PreviewStatus::Skipped(_)))
+            .map(|r| BatchItemPlan {
+                row: r.clone(),
+                orientation: orient_map.get(&r.id).copied().unwrap_or(1),
+            })
+            .collect();
+
+        if plans.is_empty() {
+            self.last_action_message = Some(("Aucun fichier sélectionné à traiter.".to_string(), true));
+            return;
         }
 
-        if errors.is_empty() {
-            self.last_action_message = Some(format!("OK: {ok_count} opérations exécutées."));
-            self.inputs.clear();
-            self.seen_canonical.clear();
-            self.preview_rows.clear();
-        } else {
-            self.last_action_message = Some(format!(
-                "{ok_count} OK, {} erreur(s): {}",
-                errors.len(),
-                errors[0]
+        if self.dry_run {
+            let rows: Vec<PreviewRow> = plans.iter().map(|p| p.row.clone()).collect();
+            let steps = plan_atomic_renames(&rows);
+            let resize_note = if self.image_config.is_transform_active() {
+                " + redimensionnement/conversion image"
+            } else {
+                ""
+            };
+            self.last_action_message = Some((
+                format!(
+                    "Simulation (0 écriture) : {} fichier(s) sélectionnés, {} opération(s) de renommage{resize_note}.",
+                    plans.len(),
+                    steps.len()
+                ),
+                false,
             ));
+            return;
         }
+
+        let total = plans.len();
+        let done = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let img_cfg = self.image_config.clone();
+        let in_place = self.in_place;
+        let done_bg = Arc::clone(&done);
+        let cancel_bg = Arc::clone(&cancel);
+
+        std::thread::spawn(move || {
+            let report = execute_batch(&plans, &img_cfg, in_place, done_bg, cancel_bg);
+            let _ = tx.send(report);
+        });
+
+        self.running_batch = Some(RunningBatch {
+            total,
+            done,
+            cancel,
+            rx,
+        });
     }
 }
 
 impl eframe::App for PhotoResizerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_update_events();
-        if matches!(
-            self.update_state,
-            UpdateState::Checking | UpdateState::Downloading
-        ) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        self.poll_background_tasks();
+        if self.running_batch.is_some()
+            || matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Downloading
+            )
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
         // Handle drag & drop of files and folders
@@ -270,364 +583,995 @@ impl eframe::App for PhotoResizerApp {
 
         self.refresh_preview_if_needed();
 
-        // Top bar: title, mode badge, language switcher, update check, Sponsor button
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(self.translator.t("app-title"));
-                ui.label(
-                    RichText::new(if self.storage.portable {
-                        self.translator.t("mode-portable")
-                    } else {
-                        self.translator.t("mode-standard")
-                    })
-                    .small()
-                    .weak(),
-                );
+        // ── TOP NAVIGATION BAR (always full-width, single crisp row, fullscreen-safe) ──
+        let top_bg = if self.dark_mode {
+            Color32::from_rgb(15, 23, 42)
+        } else {
+            Color32::from_rgb(248, 250, 252)
+        };
+        let top_border = if self.dark_mode {
+            Color32::from_rgb(30, 41, 59)
+        } else {
+            Color32::from_rgb(226, 232, 240)
+        };
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // ♥ Sponsor button
-                    let sponsor_btn = egui::Button::new(
-                        RichText::new(self.translator.t("btn-sponsor"))
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgb(219, 39, 119));
-                    if ui.add(sponsor_btn).on_hover_text(SPONSOR_URL).clicked() {
-                        let _ = open::that(SPONSOR_URL);
-                    }
-
-                    // Check for updates button
-                    let checking = matches!(
-                        self.update_state,
-                        UpdateState::Checking | UpdateState::Downloading
-                    );
-                    if ui
-                        .add_enabled(
-                            !checking,
-                            egui::Button::new(self.translator.t("btn-check-updates")),
-                        )
-                        .clicked()
-                    {
-                        self.start_update_check();
-                    }
-
-                    // Language switcher (5 languages, instant live update)
-                    let current_lang = self.translator.language();
-                    egui::ComboBox::from_id_salt("language_selector")
-                        .selected_text(current_lang.native_name())
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            for lang in Language::ALL {
-                                if ui
-                                    .selectable_label(current_lang == lang, lang.native_name())
-                                    .clicked()
-                                {
-                                    self.translator.set_language(lang);
-                                }
-                            }
-                        });
-                });
-            });
-
-            // Update status bar when active
-            self.render_update_banner(ui);
-            ui.add_space(4.0);
-        });
-
-        // Left settings panel
-        egui::SidePanel::left("settings_panel")
-            .resizable(true)
-            .default_width(290.0)
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(top_bg)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .stroke(Stroke::new(1.0, top_border)),
+            )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Left: crisp painted app icon + title + mode badge
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_rect, IconKind::AppCamera, Color32::WHITE);
                     ui.add_space(4.0);
-                    ui.strong(self.translator.t("section-presets"));
-                    ui.add_space(4.0);
-
-                    let mut preset_changed = false;
-                    preset_changed |= ui
-                        .radio_value(
-                            &mut self.rename_preset,
-                            RenamePreset::CameraImg,
-                            self.translator.t("preset-camera-img"),
-                        )
-                        .changed();
-                    preset_changed |= ui
-                        .radio_value(
-                            &mut self.rename_preset,
-                            RenamePreset::Compact,
-                            self.translator.t("preset-compact"),
-                        )
-                        .changed();
-                    preset_changed |= ui
-                        .radio_value(
-                            &mut self.rename_preset,
-                            RenamePreset::Readable,
-                            self.translator.t("preset-readable"),
-                        )
-                        .changed();
-                    if preset_changed {
-                        self.preview_dirty = true;
-                    }
-
-                    ui.separator();
-                    ui.strong(self.translator.t("section-timezone"));
-                    ui.add_space(4.0);
-
-                    ui.label(self.translator.t("label-travel-tz"));
-                    let mut tz_changed = false;
-                    egui::ComboBox::from_id_salt("travel_tz_selector")
-                        .selected_text(&self.travel_tz_choice)
-                        .show_ui(ui, |ui| {
-                            for tz in TRAVEL_TZ_CHOICES {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.travel_tz_choice,
-                                        tz.to_string(),
-                                        tz,
-                                    )
-                                    .changed()
-                                {
-                                    tz_changed = true;
-                                }
-                            }
-                        });
-                    if tz_changed {
-                        self.time_config.travel_tz = if self.travel_tz_choice == "UTC" {
-                            TravelTimeZone::Utc
-                        } else {
-                            TravelTimeZone::Iana(self.travel_tz_choice.clone())
-                        };
-                        self.preview_dirty = true;
-                    }
-
-                    if ui
-                        .checkbox(
-                            &mut self.time_config.mvhd_is_already_local,
-                            self.translator.t("label-mvhd-local"),
-                        )
-                        .changed()
-                    {
-                        self.preview_dirty = true;
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.label(self.translator.t("label-photo-shift"));
-                        if ui
-                            .add(
-                                egui::DragValue::new(
-                                    &mut self.time_config.photo_no_offset_shift_hours,
-                                )
-                                .range(-24..=24)
-                                .suffix(" h"),
-                            )
-                            .changed()
-                        {
-                            self.preview_dirty = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label(self.translator.t("label-video-shift"));
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut self.time_config.video_shift_hours)
-                                    .range(-24..=24)
-                                    .suffix(" h"),
-                            )
-                            .changed()
-                        {
-                            self.preview_dirty = true;
-                        }
-                    });
-
-                    ui.separator();
-                    ui.checkbox(&mut self.dry_run, self.translator.t("label-dry-run"));
-                    ui.checkbox(
-                        &mut self.auto_check_updates,
-                        self.translator.t("label-auto-check-updates"),
+                    ui.label(
+                        RichText::new(self.translator.t("app-title"))
+                            .size(16.5)
+                            .strong(),
                     );
-                });
-            });
-
-        // Bottom summary bar
-        egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let total = self.preview_rows.len();
-                let renames = self
-                    .preview_rows
-                    .iter()
-                    .filter(|r| r.status == PreviewStatus::Rename)
-                    .count();
-                let collisions = self
-                    .preview_rows
-                    .iter()
-                    .filter(|r| r.status == PreviewStatus::CollisionResolved)
-                    .count();
-                let unchanged = self
-                    .preview_rows
-                    .iter()
-                    .filter(|r| r.status == PreviewStatus::Unchanged)
-                    .count();
-                let skipped = self
-                    .preview_rows
-                    .iter()
-                    .filter(|r| matches!(r.status, PreviewStatus::Skipped(_)))
-                    .count();
-
-                ui.label(self.translator.t_args(
-                    "summary-counts",
-                    &[
-                        ("total", total.to_string()),
-                        ("renames", renames.to_string()),
-                        ("collisions", collisions.to_string()),
-                        ("unchanged", unchanged.to_string()),
-                        ("skipped", skipped.to_string()),
-                    ],
-                ));
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("v{CURRENT_VERSION}")).small().weak());
-                });
-            });
-        });
-
-        // Main live preview panel
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(self.translator.t("btn-add-files")).clicked() {
-                    if let Some(files) = rfd::FileDialog::new().pick_files() {
-                        self.ingest_paths(files);
-                    }
-                }
-                if ui.button(self.translator.t("btn-add-folder")).clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.ingest_paths(vec![folder]);
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        !self.inputs.is_empty(),
-                        egui::Button::new(self.translator.t("btn-clear")),
-                    )
-                    .clicked()
-                {
-                    self.inputs.clear();
-                    self.seen_canonical.clear();
-                    self.preview_rows.clear();
-                    self.last_action_message = None;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let run_label = if self.dry_run {
-                        self.translator.t("btn-run-dry")
+                    ui.add_space(4.0);
+                    let (mode_key, mode_bg, mode_fg) = if self.storage.portable {
+                        (
+                            "mode-portable",
+                            Color32::from_rgb(22, 101, 52),
+                            Color32::from_rgb(220, 252, 231),
+                        )
                     } else {
-                        self.translator.t("btn-run-apply")
+                        (
+                            "mode-standard",
+                            Color32::from_rgb(51, 65, 85),
+                            Color32::from_rgb(226, 232, 240),
+                        )
                     };
-                    if ui
-                        .add_enabled(!self.preview_rows.is_empty(), egui::Button::new(run_label))
+                    pill_badge(ui, &self.translator.t(mode_key), mode_bg, mode_fg);
+
+                    // Right-aligned navigation controls pinned to right edge (never wraps to middle!)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // ♥ Sponsor button (vibrant rose with painted vector heart)
+                        if icon_button(
+                            ui,
+                            IconKind::Heart,
+                            &self.translator.t("btn-sponsor"),
+                            Color32::from_rgb(225, 29, 72),
+                            Color32::WHITE,
+                            true,
+                        )
+                        .on_hover_text(SPONSOR_URL)
                         .clicked()
-                    {
-                        self.execute_batch();
+                        {
+                            let _ = open::that(SPONSOR_URL);
+                        }
+
+                        // Updates button (vibrant blue)
+                        let checking = matches!(
+                            self.update_state,
+                            UpdateState::Checking | UpdateState::Downloading
+                        );
+                        if icon_button(
+                            ui,
+                            IconKind::Refresh,
+                            &self.translator.t("btn-check-updates"),
+                            Color32::from_rgb(37, 99, 235),
+                            Color32::WHITE,
+                            !checking,
+                        )
+                        .clicked()
+                        {
+                            self.start_update_check();
+                        }
+
+                        // Language dropdown WITH painted vector country flags
+                        self.render_language_selector(ui);
+
+                        // Dark / Light theme toggle button
+                        let theme_icon = if self.dark_mode {
+                            IconKind::Sun
+                        } else {
+                            IconKind::Moon
+                        };
+                        let theme_bg = if self.dark_mode {
+                            Color32::from_rgb(51, 65, 85)
+                        } else {
+                            Color32::from_rgb(226, 232, 240)
+                        };
+                        let theme_fg = if self.dark_mode {
+                            Color32::from_rgb(250, 204, 21)
+                        } else {
+                            Color32::from_rgb(30, 41, 59)
+                        };
+                        if icon_button(ui, theme_icon, "", theme_bg, theme_fg, true).clicked() {
+                            self.dark_mode = !self.dark_mode;
+                            apply_modern_style(ctx, self.dark_mode);
+                        }
+                    });
+                });
+
+                self.render_update_banner(ui);
+            });
+
+        // ── LEFT SIDEBAR (bounded width so it never expands into the middle in fullscreen) ──
+        egui::SidePanel::left("controls_sidebar")
+            .resizable(true)
+            .default_width(310.0)
+            .min_width(280.0)
+            .max_width(370.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        self.render_sidebar_controls(ui);
+                        ui.add_space(8.0);
+                    });
+            });
+
+        // ── BOTTOM STATUS BAR ──
+        egui::TopBottomPanel::bottom("bottom_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(top_bg)
+                    .inner_margin(Margin::symmetric(14, 6))
+                    .stroke(Stroke::new(1.0, top_border)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let sel_map = self.selected_map();
+                    let total = self.preview_rows.len();
+                    let selected = self
+                        .preview_rows
+                        .iter()
+                        .filter(|r| sel_map.get(&r.id).copied().unwrap_or(false))
+                        .count();
+                    let renames = self
+                        .preview_rows
+                        .iter()
+                        .filter(|r| {
+                            sel_map.get(&r.id).copied().unwrap_or(false)
+                                && r.status == PreviewStatus::Rename
+                        })
+                        .count();
+                    let collisions = self
+                        .preview_rows
+                        .iter()
+                        .filter(|r| r.status == PreviewStatus::CollisionResolved)
+                        .count();
+                    let unchanged = self
+                        .preview_rows
+                        .iter()
+                        .filter(|r| r.status == PreviewStatus::Unchanged)
+                        .count();
+
+                    ui.label(self.translator.t_args(
+                        "summary-counts",
+                        &[
+                            ("selected", selected.to_string()),
+                            ("total", total.to_string()),
+                            ("renames", renames.to_string()),
+                            ("collisions", collisions.to_string()),
+                            ("unchanged", unchanged.to_string()),
+                        ],
+                    ));
+
+                    if let Some(batch) = &self.running_batch {
+                        let done = batch.done.load(Ordering::Relaxed);
+                        let frac = if batch.total == 0 {
+                            1.0
+                        } else {
+                            (done as f32 / batch.total as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add_space(12.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(180.0)
+                                .show_percentage(),
+                        );
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("v{CURRENT_VERSION}")).small().weak());
+                    });
                 });
             });
 
-            if let Some(msg) = &self.last_action_message {
-                ui.add_space(4.0);
-                ui.label(RichText::new(msg).strong());
-            }
-
-            ui.separator();
-
-            if self.preview_rows.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new(self.translator.t("drop-hint")).weak());
-                });
-            } else {
-                egui::ScrollArea::both().show(ui, |ui| {
-                    egui::Grid::new("preview_table")
-                        .striped(true)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.strong(self.translator.t("col-type"));
-                            ui.strong(self.translator.t("col-current"));
-                            ui.strong(self.translator.t("col-target"));
-                            ui.strong(self.translator.t("col-source"));
-                            ui.strong(self.translator.t("col-offset"));
-                            ui.strong(self.translator.t("col-status"));
-                            ui.end_row();
-
-                            for row in &self.preview_rows {
-                                let kind_badge = match row.media_kind {
-                                    MediaKind::Image => "[IMG]",
-                                    MediaKind::Video => "[VID]",
-                                };
-                                ui.monospace(kind_badge);
-                                ui.monospace(&row.original_name);
-
-                                if row.status == PreviewStatus::CollisionResolved {
-                                    ui.monospace(
-                                        RichText::new(&row.resolved_target_name)
-                                            .color(Color32::from_rgb(220, 38, 38))
-                                            .strong(),
-                                    )
-                                    .on_hover_text(format!(
-                                        "{} → {}",
-                                        row.base_target_name, row.resolved_target_name
-                                    ));
-                                } else {
-                                    ui.monospace(&row.resolved_target_name);
-                                }
-
-                                ui.label(row.resolved_time.source.badge());
-                                let off_str = row
-                                    .resolved_time
-                                    .applied_offset
-                                    .map(format_offset)
-                                    .unwrap_or_else(|| "—".to_string());
-                                ui.monospace(off_str);
-
-                                let status_key = match row.status {
-                                    PreviewStatus::Rename => "status-rename",
-                                    PreviewStatus::Unchanged => "status-unchanged",
-                                    PreviewStatus::CollisionResolved => "status-collision",
-                                    PreviewStatus::Skipped(_) => "status-skipped",
-                                };
-                                ui.label(self.translator.t(status_key));
-                                ui.end_row();
-                            }
-                        });
-                });
-            }
+        // ── CENTRAL MAIN PANEL ──
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.render_central_panel(ui);
         });
     }
 }
 
 impl PhotoResizerApp {
+    fn render_language_selector(&mut self, ui: &mut egui::Ui) {
+        let current = self.translator.language();
+        let popup_id = ui.make_persistent_id("lang_flag_popup");
+
+        // Button displaying painted flag + language name
+        let font_id = egui::TextStyle::Button.resolve(ui.style());
+        let text_color = ui.visuals().text_color();
+        let galley = ui.painter().layout_no_wrap(
+            format!("{} ▾", current.native_name()),
+            font_id,
+            text_color,
+        );
+        let flag_size = Vec2::new(20.0, 13.5);
+        let btn_size = Vec2::new(10.0 + flag_size.x + 7.0 + galley.size().x + 10.0, 30.0);
+        let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
+
+        if ui.is_rect_visible(rect) {
+            let bg = if resp.hovered() {
+                ui.visuals().widgets.hovered.bg_fill
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+            let flag_rect = Rect::from_center_size(
+                Pos2::new(rect.min.x + 10.0 + flag_size.x * 0.5, rect.center().y),
+                flag_size,
+            );
+            paint_flag(ui.painter(), flag_rect, current);
+            let text_pos = Pos2::new(
+                flag_rect.max.x + 7.0,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, text_color);
+        }
+
+        if resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+        }
+
+        egui::popup_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(135.0);
+                for lang in Language::ALL {
+                    let row_size = Vec2::new(135.0, 26.0);
+                    let (r_rect, r_resp) = ui.allocate_exact_size(row_size, Sense::click());
+                    if ui.is_rect_visible(r_rect) {
+                        if current == lang || r_resp.hovered() {
+                            let bg = if current == lang {
+                                Color32::from_rgb(37, 99, 235).gamma_multiply(0.35)
+                            } else {
+                                ui.visuals().widgets.hovered.bg_fill
+                            };
+                            ui.painter().rect_filled(r_rect, CornerRadius::same(5), bg);
+                        }
+                        let f_rect = Rect::from_center_size(
+                            Pos2::new(r_rect.min.x + 16.0, r_rect.center().y),
+                            Vec2::new(20.0, 13.5),
+                        );
+                        paint_flag(ui.painter(), f_rect, lang);
+                        let g = ui.painter().layout_no_wrap(
+                            lang.native_name().to_string(),
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        );
+                        ui.painter().galley(
+                            Pos2::new(f_rect.max.x + 8.0, r_rect.center().y - g.size().y * 0.5),
+                            g,
+                            ui.visuals().text_color(),
+                        );
+                    }
+                    if r_resp.clicked() {
+                        self.translator.set_language(lang);
+                    }
+                }
+            },
+        );
+    }
+
+    fn render_sidebar_controls(&mut self, ui: &mut egui::Ui) {
+        let card = |ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Frame::group(ui.style())
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    add_contents(ui);
+                });
+            ui.add_space(6.0);
+        };
+
+        // 1. Quick Global Presets
+        card(ui, &mut |ui| {
+            ui.label(RichText::new(self.translator.t("section-global-preset")).strong());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (preset, key) in [
+                    (GlobalPreset::SortFolder, "global-sort"),
+                    (GlobalPreset::Web, "global-web"),
+                    (GlobalPreset::Share, "global-share"),
+                ] {
+                    let active = self.global_preset == preset;
+                    let fill = if active {
+                        Color32::from_rgb(37, 99, 235)
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    };
+                    let fg = if active {
+                        Color32::WHITE
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(self.translator.t(key)).color(fg))
+                                .fill(fill)
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        self.apply_global_preset(preset);
+                    }
+                }
+            });
+            if self.global_preset == GlobalPreset::Custom {
+                ui.add_space(2.0);
+                pill_badge(
+                    ui,
+                    &self.translator.t("global-custom"),
+                    Color32::from_rgb(100, 116, 139),
+                    Color32::WHITE,
+                );
+            }
+        });
+
+        // 2. Renaming section
+        card(ui, &mut |ui| {
+            ui.label(RichText::new(self.translator.t("section-presets")).strong());
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut self.enable_rename, self.translator.t("label-enable-rename"))
+                .changed()
+            {
+                self.global_preset = GlobalPreset::Custom;
+                self.preview_dirty = true;
+            }
+            if self.enable_rename {
+                ui.add_space(2.0);
+                let mut changed = false;
+                changed |= ui
+                    .radio_value(
+                        &mut self.rename_preset,
+                        RenamePreset::CameraImg,
+                        self.translator.t("preset-camera-img"),
+                    )
+                    .changed();
+                changed |= ui
+                    .radio_value(
+                        &mut self.rename_preset,
+                        RenamePreset::Compact,
+                        self.translator.t("preset-compact"),
+                    )
+                    .changed();
+                changed |= ui
+                    .radio_value(
+                        &mut self.rename_preset,
+                        RenamePreset::Readable,
+                        self.translator.t("preset-readable"),
+                    )
+                    .changed();
+                if changed {
+                    self.global_preset = GlobalPreset::Custom;
+                    self.preview_dirty = true;
+                }
+            }
+        });
+
+        // 3. Resize & Compression section
+        card(ui, &mut |ui| {
+            ui.label(RichText::new(self.translator.t("section-resize")).strong());
+            ui.add_space(4.0);
+
+            let mut changed = false;
+            egui::ComboBox::from_id_salt("resize_mode_combo")
+                .selected_text(match self.image_config.resize_mode {
+                    ResizeMode::None => self.translator.t("resize-none"),
+                    ResizeMode::MaxSide => self.translator.t("resize-max-side"),
+                    ResizeMode::Percentage => self.translator.t("resize-percentage"),
+                    ResizeMode::FitBox => self.translator.t("resize-fit-box"),
+                })
+                .width(ui.available_width() - 8.0)
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(
+                            &mut self.image_config.resize_mode,
+                            ResizeMode::None,
+                            self.translator.t("resize-none"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut self.image_config.resize_mode,
+                            ResizeMode::MaxSide,
+                            self.translator.t("resize-max-side"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut self.image_config.resize_mode,
+                            ResizeMode::Percentage,
+                            self.translator.t("resize-percentage"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut self.image_config.resize_mode,
+                            ResizeMode::FitBox,
+                            self.translator.t("resize-fit-box"),
+                        )
+                        .changed();
+                });
+
+            match self.image_config.resize_mode {
+                ResizeMode::None => {}
+                ResizeMode::MaxSide => {
+                    ui.horizontal(|ui| {
+                        ui.label(self.translator.t("resize-max-side"));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.image_config.max_side_px)
+                                    .range(100..=16000)
+                                    .speed(20)
+                                    .suffix(" px"),
+                            )
+                            .changed();
+                    });
+                }
+                ResizeMode::Percentage => {
+                    ui.horizontal(|ui| {
+                        ui.label(self.translator.t("resize-percentage"));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.image_config.percentage)
+                                    .range(5..=200)
+                                    .suffix(" %"),
+                            )
+                            .changed();
+                    });
+                }
+                ResizeMode::FitBox => {
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.image_config.box_width_px)
+                                    .range(100..=16000)
+                                    .suffix(" px"),
+                            )
+                            .changed();
+                        ui.label("×");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.image_config.box_height_px)
+                                    .range(100..=16000)
+                                    .suffix(" px"),
+                            )
+                            .changed();
+                    });
+                }
+            }
+
+            if self.image_config.resize_mode != ResizeMode::None {
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.no_upscale,
+                        self.translator.t("label-no-upscale"),
+                    )
+                    .changed();
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(self.translator.t("label-format"));
+                egui::ComboBox::from_id_salt("output_format_combo")
+                    .selected_text(match self.image_config.output_format {
+                        OutputFormat::Original => self.translator.t("format-original"),
+                        OutputFormat::WebP => "WebP".to_string(),
+                        OutputFormat::Jpeg => "JPEG".to_string(),
+                        OutputFormat::Png => "PNG".to_string(),
+                    })
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.image_config.output_format,
+                                OutputFormat::Original,
+                                self.translator.t("format-original"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut self.image_config.output_format, OutputFormat::WebP, "WebP")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut self.image_config.output_format, OutputFormat::Jpeg, "JPEG")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut self.image_config.output_format, OutputFormat::Png, "PNG")
+                            .changed();
+                    });
+            });
+
+            if matches!(
+                self.image_config.output_format,
+                OutputFormat::Jpeg | OutputFormat::Original
+            ) && self.image_config.is_transform_active()
+            {
+                ui.horizontal(|ui| {
+                    ui.label(self.translator.t("label-quality"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.image_config.quality, 10..=100))
+                        .changed();
+                });
+            }
+
+            changed |= ui
+                .checkbox(
+                    &mut self.image_config.preserve_mtime,
+                    self.translator.t("label-preserve-mtime"),
+                )
+                .changed();
+
+            if self.image_config.is_transform_active() {
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.keep_original_if_larger,
+                        self.translator.t("label-keep-if-larger"),
+                    )
+                    .changed();
+            }
+
+            if changed {
+                self.global_preset = GlobalPreset::Custom;
+                self.preview_dirty = true;
+            }
+        });
+
+        // 4. Destination section
+        card(ui, &mut |ui| {
+            ui.label(RichText::new(self.translator.t("section-destination")).strong());
+            ui.add_space(4.0);
+            let mut changed = false;
+            changed |= ui
+                .radio_value(&mut self.in_place, true, self.translator.t("dest-in-place"))
+                .changed();
+            changed |= ui
+                .radio_value(&mut self.in_place, false, self.translator.t("dest-folder"))
+                .changed();
+
+            if !self.in_place {
+                ui.add_space(4.0);
+                if ui.button(self.translator.t("btn-choose-output")).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.output_dir = Some(dir);
+                        changed = true;
+                    }
+                }
+                if let Some(dir) = &self.output_dir {
+                    ui.label(RichText::new(dir.display().to_string()).small().weak());
+                }
+            }
+            if changed {
+                self.preview_dirty = true;
+            }
+        });
+
+        // 5. Manual time/timezone editing — HIDDEN unless user explicitly activates it
+        card(ui, &mut |ui| {
+            if ui
+                .checkbox(
+                    &mut self.manual_time_edit,
+                    self.translator.t("toggle-manual-time"),
+                )
+                .changed()
+            {
+                self.preview_dirty = true;
+            }
+
+            if self.manual_time_edit {
+                ui.add_space(6.0);
+                ui.label(self.translator.t("label-travel-tz"));
+                let mut tz_changed = false;
+                egui::ComboBox::from_id_salt("travel_tz_selector")
+                    .selected_text(&self.travel_tz_choice)
+                    .show_ui(ui, |ui| {
+                        for tz in TRAVEL_TZ_CHOICES {
+                            if ui
+                                .selectable_value(&mut self.travel_tz_choice, tz.to_string(), tz)
+                                .changed()
+                            {
+                                tz_changed = true;
+                            }
+                        }
+                    });
+                if tz_changed {
+                    self.time_config.travel_tz = if self.travel_tz_choice == "UTC" {
+                        TravelTimeZone::Utc
+                    } else {
+                        TravelTimeZone::Iana(self.travel_tz_choice.clone())
+                    };
+                    self.preview_dirty = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut self.time_config.mvhd_is_already_local,
+                        self.translator.t("label-mvhd-local"),
+                    )
+                    .changed()
+                {
+                    self.preview_dirty = true;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(self.translator.t("label-photo-shift"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.time_config.photo_no_offset_shift_hours)
+                                .range(-24..=24)
+                                .suffix(" h"),
+                        )
+                        .changed()
+                    {
+                        self.preview_dirty = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(self.translator.t("label-video-shift"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.time_config.video_shift_hours)
+                                .range(-24..=24)
+                                .suffix(" h"),
+                        )
+                        .changed()
+                    {
+                        self.preview_dirty = true;
+                    }
+                });
+            }
+        });
+
+        // 6. Dry-run & startup update preference (no "(opt-in)" label)
+        card(ui, &mut |ui| {
+            ui.checkbox(&mut self.dry_run, self.translator.t("label-dry-run"));
+            ui.checkbox(
+                &mut self.auto_check_updates,
+                self.translator.t("label-auto-check-updates"),
+            );
+        });
+    }
+
+    fn render_central_panel(&mut self, ui: &mut egui::Ui) {
+        let is_running = self.running_batch.is_some();
+
+        // Main action toolbar
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if icon_button(
+                ui,
+                IconKind::FilePlus,
+                &self.translator.t("btn-add-files"),
+                Color32::from_rgb(59, 130, 246),
+                Color32::WHITE,
+                !is_running,
+            )
+            .clicked()
+            {
+                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                    self.ingest_paths(files);
+                }
+            }
+
+            if icon_button(
+                ui,
+                IconKind::Folder,
+                &self.translator.t("btn-add-folder"),
+                Color32::from_rgb(79, 70, 229),
+                Color32::WHITE,
+                !is_running,
+            )
+            .clicked()
+            {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.ingest_paths(vec![folder]);
+                }
+            }
+
+            if icon_button(
+                ui,
+                IconKind::Trash,
+                &self.translator.t("btn-clear"),
+                Color32::from_rgb(100, 116, 139),
+                Color32::WHITE,
+                !is_running && !self.items.is_empty(),
+            )
+            .clicked()
+            {
+                self.items.clear();
+                self.seen_canonical.clear();
+                self.preview_rows.clear();
+                self.last_action_message = None;
+            }
+
+            // Right-aligned primary CTA: Start processing / Simulate / Cancel
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(batch) = &self.running_batch {
+                    if icon_button(
+                        ui,
+                        IconKind::Stop,
+                        &self.translator.t("btn-cancel"),
+                        Color32::from_rgb(220, 38, 38),
+                        Color32::WHITE,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        batch.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    let (icon, label, fill) = if self.dry_run {
+                        (
+                            IconKind::Eye,
+                            self.translator.t("btn-run-dry"),
+                            Color32::from_rgb(217, 119, 6),
+                        )
+                    } else {
+                        (
+                            IconKind::Play,
+                            self.translator.t("btn-run-apply"),
+                            Color32::from_rgb(16, 185, 129),
+                        )
+                    };
+                    if icon_button(
+                        ui,
+                        icon,
+                        &label,
+                        fill,
+                        Color32::WHITE,
+                        !self.preview_rows.is_empty(),
+                    )
+                    .clicked()
+                    {
+                        self.trigger_execution();
+                    }
+                }
+            });
+        });
+
+        // Quick selection & exclusion buttons
+        if !self.preview_rows.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button(self.translator.t("filter-all")).clicked() {
+                    for item in &mut self.items {
+                        if item.input.pre_skip.is_none() {
+                            item.selected = true;
+                        }
+                    }
+                }
+                if ui.small_button(self.translator.t("filter-none")).clicked() {
+                    for item in &mut self.items {
+                        item.selected = false;
+                    }
+                }
+                ui.separator();
+                if ui
+                    .small_button(self.translator.t("filter-excl-videos"))
+                    .clicked()
+                {
+                    self.quick_exclude_videos();
+                }
+                if ui
+                    .small_button(self.translator.t("filter-excl-photos"))
+                    .clicked()
+                {
+                    self.quick_exclude_photos();
+                }
+                if ui
+                    .small_button(self.translator.t("filter-excl-collisions"))
+                    .clicked()
+                {
+                    self.quick_exclude_collisions();
+                }
+                if ui
+                    .small_button(self.translator.t("filter-excl-unchanged"))
+                    .clicked()
+                {
+                    self.quick_exclude_unchanged();
+                }
+                if ui
+                    .small_button(self.translator.t("filter-excl-mtime"))
+                    .clicked()
+                {
+                    self.quick_exclude_mtime();
+                }
+            });
+        }
+
+        if let Some((msg, is_err)) = &self.last_action_message {
+            ui.add_space(6.0);
+            let color = if *is_err {
+                Color32::from_rgb(239, 68, 68)
+            } else {
+                Color32::from_rgb(16, 185, 129)
+            };
+            ui.label(RichText::new(msg).color(color).strong());
+        }
+
+        ui.separator();
+
+        if self.preview_rows.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(self.translator.t("drop-hint"))
+                        .size(15.0)
+                        .weak(),
+                );
+            });
+            return;
+        }
+
+        // Full-width live preview table with per-file checkboxes
+        let sel_map = self.selected_map();
+        let mut toggle_queue: Vec<(usize, bool)> = Vec::new();
+
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("preview_table")
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .min_col_width(32.0)
+                    .show(ui, |ui| {
+                        ui.strong("✓");
+                        ui.strong(self.translator.t("col-type"));
+                        ui.strong(self.translator.t("col-current"));
+                        ui.strong(self.translator.t("col-target"));
+                        ui.strong(self.translator.t("col-source"));
+                        ui.strong(self.translator.t("col-offset"));
+                        ui.strong(self.translator.t("col-status"));
+                        ui.end_row();
+
+                        for row in &self.preview_rows {
+                            let mut checked = sel_map.get(&row.id).copied().unwrap_or(false);
+                            let can_select = !matches!(row.status, PreviewStatus::Skipped(_));
+                            if ui
+                                .add_enabled(can_select, egui::Checkbox::without_text(&mut checked))
+                                .changed()
+                            {
+                                toggle_queue.push((row.id, checked));
+                            }
+
+                            let (kind_txt, kind_bg) = match row.media_kind {
+                                MediaKind::Image => ("IMG", Color32::from_rgb(37, 99, 235)),
+                                MediaKind::Video => ("VID", Color32::from_rgb(147, 51, 234)),
+                            };
+                            pill_badge(
+                                ui,
+                                kind_txt,
+                                if checked {
+                                    kind_bg
+                                } else {
+                                    kind_bg.gamma_multiply(0.35)
+                                },
+                                Color32::WHITE,
+                            );
+
+                            let cur_text = RichText::new(&row.original_name).monospace();
+                            ui.label(if checked { cur_text } else { cur_text.weak() });
+
+                            if !checked {
+                                ui.label(
+                                    RichText::new(&row.resolved_target_name)
+                                        .monospace()
+                                        .weak()
+                                        .strikethrough(),
+                                );
+                            } else if row.status == PreviewStatus::CollisionResolved {
+                                ui.label(
+                                    RichText::new(&row.resolved_target_name)
+                                        .monospace()
+                                        .color(Color32::from_rgb(239, 68, 68))
+                                        .strong(),
+                                )
+                                .on_hover_text(format!(
+                                    "{} → {}",
+                                    row.base_target_name, row.resolved_target_name
+                                ));
+                            } else {
+                                ui.label(
+                                    RichText::new(&row.resolved_target_name)
+                                        .monospace()
+                                        .strong(),
+                                );
+                            }
+
+                            let src_badge = row.resolved_time.source.badge();
+                            let src_bg = match row.resolved_time.source {
+                                DateSource::ExifDateTimeOriginal
+                                | DateSource::ExifDateTimeDigitized => {
+                                    Color32::from_rgb(20, 83, 45)
+                                }
+                                DateSource::QuickTimeCreationDate | DateSource::Mp4MvhdUtc => {
+                                    Color32::from_rgb(30, 58, 138)
+                                }
+                                DateSource::Mtime => Color32::from_rgb(180, 83, 9),
+                                _ => Color32::from_rgb(71, 85, 105),
+                            };
+                            pill_badge(ui, src_badge, src_bg, Color32::WHITE);
+
+                            let off_str = row
+                                .resolved_time
+                                .applied_offset
+                                .map(format_offset)
+                                .unwrap_or_else(|| "—".to_string());
+                            ui.monospace(off_str);
+
+                            let (status_key, st_bg) = if !checked
+                                && !matches!(row.status, PreviewStatus::Skipped(_))
+                            {
+                                ("status-excluded", Color32::from_rgb(100, 116, 139))
+                            } else {
+                                match row.status {
+                                    PreviewStatus::Rename => {
+                                        ("status-rename", Color32::from_rgb(16, 185, 129))
+                                    }
+                                    PreviewStatus::Unchanged => {
+                                        ("status-unchanged", Color32::from_rgb(71, 85, 105))
+                                    }
+                                    PreviewStatus::CollisionResolved => {
+                                        ("status-collision", Color32::from_rgb(220, 38, 38))
+                                    }
+                                    PreviewStatus::Skipped(_) => {
+                                        ("status-skipped", Color32::from_rgb(180, 83, 9))
+                                    }
+                                }
+                            };
+                            pill_badge(ui, &self.translator.t(status_key), st_bg, Color32::WHITE);
+
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        for (id, val) in toggle_queue {
+            self.set_selected(id, val);
+        }
+    }
+
     fn render_update_banner(&mut self, ui: &mut egui::Ui) {
         let mut download_release: Option<ReleaseInfo> = None;
 
         match &self.update_state {
             UpdateState::Idle => {}
             UpdateState::Checking => {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(self.translator.t("update-checking"));
                 });
             }
             UpdateState::UpToDate { version } => {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(
                         self.translator
                             .t_args("update-up-to-date", &[("version", version.clone())]),
                     )
-                    .color(Color32::from_rgb(22, 163, 74)),
+                    .color(Color32::from_rgb(34, 197, 94))
+                    .strong(),
                 );
             }
             UpdateState::Available { release } => {
                 let release_clone = release.clone();
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(self.translator.t_args(
@@ -637,15 +1581,25 @@ impl PhotoResizerApp {
                                 ("current", CURRENT_VERSION.to_string()),
                             ],
                         ))
+                        .color(Color32::from_rgb(56, 189, 248))
                         .strong(),
                     );
                     if self.dist.supports_auto_apply()
                         && release.asset_download_url.is_some()
                         && release.checksums_url.is_some()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(self.translator.t("btn-install-update"))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(16, 185, 129))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
                     {
-                        if ui.button(self.translator.t("btn-install-update")).clicked() {
-                            download_release = Some(release_clone.clone());
-                        }
+                        download_release = Some(release_clone.clone());
                     }
                     if ui.button(self.translator.t("btn-open-release")).clicked() {
                         let _ = open::that(&release_clone.html_url);
@@ -653,29 +1607,32 @@ impl PhotoResizerApp {
                 });
             }
             UpdateState::Downloading => {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(self.translator.t("update-downloading"));
                 });
             }
             UpdateState::ReadyToRestart { downloaded_path } => {
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(self.translator.t("update-ready"))
-                            .color(Color32::from_rgb(22, 163, 74))
+                            .color(Color32::from_rgb(34, 197, 94))
                             .strong(),
                     );
                     ui.monospace(downloaded_path.display().to_string());
                 });
             }
             UpdateState::Error(err) => {
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(
                             self.translator
                                 .t_args("update-error", &[("error", err.clone())]),
                         )
-                        .color(Color32::from_rgb(220, 38, 38)),
+                        .color(Color32::from_rgb(239, 68, 68)),
                     );
                     if ui.button(self.translator.t("btn-open-release")).clicked() {
                         let _ = open::that(RELEASES_PAGE_URL);
@@ -687,5 +1644,36 @@ impl PhotoResizerApp {
         if let Some(rel) = download_release {
             self.start_update_download(rel);
         }
+    }
+}
+
+fn apply_modern_style(ctx: &egui::Context, dark: bool) {
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    ctx.set_style(style);
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.2} Mo", b / MB)
+    } else if b >= KB {
+        format!("{:.1} Ko", b / KB)
+    } else {
+        format!("{bytes} o")
     }
 }

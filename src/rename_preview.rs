@@ -21,7 +21,8 @@ pub enum RenamePreset {
     CameraImg,
     /// Compact without prefix: `YYYYMMDD_HHMMSS` (e.g. `20260714_184205.jpg`).
     Compact,
-    /// Readable with 3-digit counter: `YYYY-MM-DD_HH-MM-SS_001` (e.g. `2026-07-14_18-42-05_001.jpg`).
+    /// Readable without forced counter: `YYYY-MM-DD_HH-MM-SS` (e.g. `2026-07-14_18-42-05.jpg`).
+    /// Collision suffix (`_1`, `_2`…) is only added when a real collision occurs.
     Readable,
 }
 
@@ -109,8 +110,6 @@ pub fn build_rename_preview(
 
     // Track case-insensitively reserved target filenames per target directory.
     let mut occupied: HashMap<PathBuf, HashSet<String>> = HashMap::new();
-    // Sequence counter per target directory for `RenamePreset::Readable`.
-    let mut readable_seq: HashMap<PathBuf, usize> = HashMap::new();
 
     // Pre-pass: compute base names for non-skipped items and reserve any `src == dst`
     // files first so an already-conforming file is never displaced by an earlier-sorting file.
@@ -131,11 +130,7 @@ pub fn build_rename_preview(
         let base_name = match preset {
             RenamePreset::CameraImg => format_with_ext(&format!("IMG_{}", wc.format_compact()), &ext),
             RenamePreset::Compact => format_with_ext(&wc.format_compact(), &ext),
-            RenamePreset::Readable => {
-                let counter = readable_seq.entry(input.target_dir.clone()).or_insert(0);
-                *counter += 1;
-                format_with_ext(&format!("{}_{:03}", wc.format_readable(), *counter), &ext)
-            }
+            RenamePreset::Readable => format_with_ext(&wc.format_readable(), &ext),
         };
 
         let candidate_path = input.target_dir.join(&base_name);
@@ -341,11 +336,11 @@ fn split_stem_ext(filename: &str) -> (&str, &str) {
 }
 
 /// Helper for formatting a `WallClock` directly with a given `RenamePreset`.
-pub fn format_stem_for_preset(wc: WallClock, preset: RenamePreset, readable_index: usize) -> String {
+pub fn format_stem_for_preset(wc: WallClock, preset: RenamePreset) -> String {
     match preset {
         RenamePreset::CameraImg => format!("IMG_{}", wc.format_compact()),
         RenamePreset::Compact => wc.format_compact(),
-        RenamePreset::Readable => format!("{}_{:03}", wc.format_readable(), readable_index),
+        RenamePreset::Readable => wc.format_readable(),
     }
 }
 
