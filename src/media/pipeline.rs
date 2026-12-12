@@ -1,16 +1,23 @@
 //! Image resizing, EXIF orientation (1–8), format conversion, animated media guard,
 //! and atomic batch execution (rename + resize).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage};
+use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum decoded image dimension (prevents decompression bomb OOMs).
+const MAX_IMAGE_DIM: u32 = 25_000;
+/// Maximum decoded pixel allocation (512 MiB).
+const MAX_IMAGE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
 use crate::rename_preview::{PreviewRow, PreviewStatus, RenamePreset, plan_atomic_renames};
 use crate::wall_clock::MediaKind;
@@ -244,12 +251,18 @@ pub fn process_single_image(
         .ok()
         .map(|m| filetime::FileTime::from_last_modification_time(&m));
 
-    let img = ImageReader::open(src)
+    let mut reader = ImageReader::open(src)
         .map_err(|e| format!("open: {e}"))?
         .with_guessed_format()
-        .map_err(|e| format!("format: {e}"))?
-        .decode()
-        .map_err(|e| format!("decode: {e}"))?;
+        .map_err(|e| format!("format: {e}"))?;
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let img = reader.decode().map_err(|e| format!("decode: {e}"))?;
 
     let oriented = apply_exif_orientation(img, orientation);
     let (orig_w, orig_h) = (oriented.width(), oriented.height());
@@ -279,37 +292,39 @@ pub fn process_single_image(
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
 
-    let tmp_name = format!(
-        ".prr_enc_{}.tmp",
-        dst.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "img".to_string())
-    );
-    let tmp_path = parent.join(tmp_name);
+    let (tmp_path, mut out_file) =
+        create_exclusive_temp_file(parent, ".prr_enc").map_err(|e| format!("create tmp: {e}"))?;
 
     {
-        let mut out_file = File::create(&tmp_path).map_err(|e| format!("create tmp: {e}"))?;
         match target_format {
             ImageFormat::Jpeg => {
                 let rgb = flatten_to_rgb(&final_img, cfg.flatten_bg_rgb);
                 let mut enc =
                     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out_file, cfg.quality);
                 enc.encode_image(&DynamicImage::ImageRgb8(rgb))
-                    .map_err(|e| format!("encode jpeg: {e}"))?;
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&tmp_path);
+                        format!("encode jpeg: {e}")
+                    })?;
             }
             ImageFormat::Bmp => {
                 let rgb = flatten_to_rgb(&final_img, cfg.flatten_bg_rgb);
                 DynamicImage::ImageRgb8(rgb)
                     .write_to(&mut out_file, ImageFormat::Bmp)
-                    .map_err(|e| format!("encode bmp: {e}"))?;
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&tmp_path);
+                        format!("encode bmp: {e}")
+                    })?;
             }
             fmt => {
-                final_img
-                    .write_to(&mut out_file, fmt)
-                    .map_err(|e| format!("encode {fmt:?}: {e}"))?;
+                final_img.write_to(&mut out_file, fmt).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("encode {fmt:?}: {e}")
+                })?;
             }
         }
     }
+    drop(out_file);
 
     let new_size = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     let same_dims_and_format =
@@ -378,18 +393,90 @@ fn resolve_image_format(dst: &Path, output_format: OutputFormat) -> ImageFormat 
     }
 }
 
+/// Creates a unique temporary file using `O_CREAT | O_EXCL` (`create_new(true)`)
+/// so a pre-existing file or symlink can never be clobbered or followed.
+fn create_exclusive_temp_file(dir: &Path, prefix: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{prefix}_{pid}_{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file",
+    ))
+}
+
 fn atomic_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         if dst.exists() {
-            fs::remove_file(dst)?;
+            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+            let pid = std::process::id();
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let backup = parent.join(format!(".prr_bak_{pid}_{seq}.tmp"));
+            fs::rename(dst, &backup)?;
+            match fs::rename(tmp, dst) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(e) => {
+                    // Roll back original file if final rename fails
+                    let _ = fs::rename(&backup, dst);
+                    Err(e)
+                }
+            }
+        } else {
+            fs::rename(tmp, dst)
         }
-        fs::rename(tmp, dst)
     }
     #[cfg(not(target_os = "windows"))]
     {
         fs::rename(tmp, dst)
     }
+}
+
+/// Returns `true` if `a` and `b` refer to the same file on disk (safe on case-insensitive OSes).
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `output_dir` is equal to or nested inside any source parent directory.
+pub fn is_output_inside_any_source(output_dir: &Path, source_files: &[PathBuf]) -> bool {
+    let out_canon = fs::canonicalize(output_dir).unwrap_or_else(|_| output_dir.to_path_buf());
+    for src in source_files {
+        if let Some(parent) = src.parent() {
+            let src_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            if out_canon.starts_with(&src_canon) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -502,8 +589,9 @@ pub fn execute_batch(
                     report.bytes_before += before;
                     report.bytes_after += after;
                     report.ok_count += 1;
-                    // In-place with format change (e.g. .jpg -> .webp): remove original source after verified write
-                    if in_place && src != dst {
+                    // In-place with format change (e.g. .jpg -> .webp): remove original source
+                    // ONLY when it does not refer to the same file (safe on case-insensitive Windows).
+                    if in_place && !paths_refer_to_same_file(src, dst) {
                         let _ = fs::remove_file(src);
                     }
                 }
@@ -543,5 +631,31 @@ mod tests {
         let landscape = DynamicImage::ImageRgba8(image::RgbaImage::new(40, 20));
         let upright = apply_exif_orientation(landscape, 6);
         assert_eq!((upright.width(), upright.height()), (20, 40));
+    }
+
+    #[test]
+    fn output_dir_inside_source_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("photos");
+        let nested_out = src_dir.join("out");
+        let sibling_out = tmp.path().join("export");
+        fs::create_dir_all(&nested_out).unwrap();
+        fs::create_dir_all(&sibling_out).unwrap();
+
+        let src_file = src_dir.join("IMG_1.jpg");
+        fs::write(&src_file, b"x").unwrap();
+
+        assert!(is_output_inside_any_source(&nested_out, &[src_file.clone()]));
+        assert!(is_output_inside_any_source(&src_dir, &[src_file.clone()]));
+        assert!(!is_output_inside_any_source(&sibling_out, &[src_file]));
+    }
+
+    #[test]
+    fn exclusive_temp_file_creates_unique_non_colliding_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (p1, _f1) = create_exclusive_temp_file(tmp.path(), ".prr_test").unwrap();
+        let (p2, _f2) = create_exclusive_temp_file(tmp.path(), ".prr_test").unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.exists() && p2.exists());
     }
 }

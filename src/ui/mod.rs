@@ -21,7 +21,7 @@ use crate::config::StoragePaths;
 use crate::i18n::{Language, Translator};
 use crate::media::pipeline::{
     BatchExecutionReport, BatchItemPlan, ImageProcessConfig, OutputFormat, ResizeMode,
-    execute_batch,
+    execute_batch, is_output_inside_any_source,
 };
 use crate::media::{ClassifiedMedia, classify_extension};
 use crate::metadata::read_metadata;
@@ -31,7 +31,7 @@ use crate::rename_preview::{
 use crate::ui::icons::{IconKind, icon_button, paint_flag, paint_icon, pill_badge};
 use crate::updater::{
     CURRENT_VERSION, DistributionKind, RELEASES_PAGE_URL, SPONSOR_URL, UpdateCheckOutcome,
-    UpdateState, check_latest_release,
+    UpdateState, check_latest_release, sanitize_release_url,
 };
 use crate::wall_clock::{
     DateSource, DateSourcePreference, MediaKind, TimeResolutionConfig, TravelTimeZone,
@@ -554,12 +554,23 @@ impl PhotoResizerApp {
             return;
         }
 
-        if !self.in_place && self.output_dir.is_none() {
-            self.last_action_message = Some((
-                "Choisissez un dossier de sortie ou passez en mode « Sur place ».".to_string(),
-                true,
-            ));
-            return;
+        if !self.in_place {
+            let Some(out_dir) = &self.output_dir else {
+                self.last_action_message = Some((
+                    "Choisissez un dossier de sortie ou passez en mode « Sur place ».".to_string(),
+                    true,
+                ));
+                return;
+            };
+            let source_paths: Vec<PathBuf> =
+                self.items.iter().map(|i| i.input.source_path.clone()).collect();
+            if is_output_inside_any_source(out_dir, &source_paths) {
+                self.last_action_message = Some((
+                    "Le dossier de sortie ne peut pas être dans un dossier source.".to_string(),
+                    true,
+                ));
+                return;
+            }
         }
 
         let sel_map = self.selected_map();
@@ -1896,7 +1907,7 @@ impl PhotoResizerApp {
                 );
             }
             UpdateState::Available { release } => {
-                let html_url = release.html_url.clone();
+                let safe_url = sanitize_release_url(&release.html_url);
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1922,7 +1933,7 @@ impl PhotoResizerApp {
                         )
                         .clicked()
                     {
-                        let _ = open::that(&html_url);
+                        let _ = open::that(&safe_url);
                     }
                 });
             }
@@ -1941,7 +1952,6 @@ impl PhotoResizerApp {
                     }
                 });
             }
-            UpdateState::Downloading | UpdateState::ReadyToRestart { .. } => {}
         }
     }
 }

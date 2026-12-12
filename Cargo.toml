@@ -1,6 +1,6 @@
 [package]
 name = "photo-resizer-renamer"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Offline photo resizer, compressor, and timezone-safe media renamer (Windows & Linux)"
@@ -35,7 +35,6 @@ sys-locale = "0.3"
 rfd = "0.15"
 thiserror = "2.0"
 ureq = { version = "2.12", features = ["json"] }
-sha2 = "0.10"
 open = "5.3"
 
 [target.'cfg(windows)'.build-dependencies]

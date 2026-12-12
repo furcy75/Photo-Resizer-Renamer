@@ -323,7 +323,13 @@ fn path_ci_key(path: &Path) -> (PathBuf, String) {
 }
 
 fn normalize_extension(ext: &str) -> String {
-    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+    ext.trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(10)
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 fn format_with_ext(stem: &str, ext: &str) -> String {
@@ -563,5 +569,12 @@ mod tests {
         // Verify both files survived intact with swapped contents.
         assert_eq!(std::fs::read(&path_b).unwrap(), b"CONTENT_A");
         assert_eq!(std::fs::read(&path_a).unwrap(), b"CONTENT_B");
+    }
+
+    #[test]
+    fn extension_sanitization_strips_path_traversal_characters() {
+        assert_eq!(normalize_extension("../../evil.jpg"), "eviljpg");
+        assert_eq!(normalize_extension(".JPG"), "jpg");
+        assert_eq!(normalize_extension("webp/../../x"), "webpx");
     }
 }

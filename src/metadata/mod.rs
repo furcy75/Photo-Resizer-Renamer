@@ -160,12 +160,15 @@ fn walk_boxes<R: Read + Seek>(
     depth: u8,
     info: &mut Mp4TimeInfo,
 ) {
-    if depth > 5 || start + 8 > end {
+    const MAX_BOX_ITERATIONS: usize = 4096;
+    if depth > 5 || start.checked_add(8).is_none_or(|s| s > end) {
         return;
     }
 
     let mut pos = start;
-    while pos + 8 <= end {
+    let mut iterations = 0usize;
+    while pos.checked_add(8).is_some_and(|s| s <= end) && iterations < MAX_BOX_ITERATIONS {
+        iterations += 1;
         if reader.seek(SeekFrom::Start(pos)).is_err() {
             break;
         }
@@ -189,12 +192,15 @@ fn walk_boxes<R: Read + Seek>(
             (size32, 8u64)
         };
 
-        if box_size < header_len || pos + box_size > end {
+        let Some(content_end) = pos.checked_add(box_size) else {
+            break;
+        };
+        let Some(content_start) = pos.checked_add(header_len) else {
+            break;
+        };
+        if box_size < header_len || content_end > end {
             break;
         }
-
-        let content_start = pos + header_len;
-        let content_end = pos + box_size;
 
         match box_type {
             b"moov" | b"udta" => {
@@ -282,19 +288,23 @@ fn parse_meta_box<R: Read + Seek>(
     let mut ilst_slice: Option<&[u8]> = None;
 
     let mut pos = offset;
-    while pos + 8 <= data.len() {
-        let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        if size < 8 || pos + size > data.len() {
+    while pos.checked_add(8).is_some_and(|s| s <= data.len()) {
+        let size =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let Some(next_pos) = pos.checked_add(size) else {
+            break;
+        };
+        if size < 8 || next_pos > data.len() {
             break;
         }
         let kind = &data[pos + 4..pos + 8];
-        let body = &data[pos + 8..pos + size];
+        let body = &data[pos + 8..next_pos];
 
         if kind == b"keys" && body.len() >= 8 {
             let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
             let mut kpos = 8usize;
             for idx in 1..=count {
-                if kpos + 8 > body.len() {
+                if kpos.checked_add(8).is_none_or(|s| s > body.len()) {
                     break;
                 }
                 let ksize = u32::from_be_bytes([
@@ -303,21 +313,24 @@ fn parse_meta_box<R: Read + Seek>(
                     body[kpos + 2],
                     body[kpos + 3],
                 ]) as usize;
-                if ksize < 8 || kpos + ksize > body.len() {
+                let Some(next_kpos) = kpos.checked_add(ksize) else {
+                    break;
+                };
+                if ksize < 8 || next_kpos > body.len() {
                     break;
                 }
-                let key_val = &body[kpos + 8..kpos + ksize];
+                let key_val = &body[kpos + 8..next_kpos];
                 if key_val == b"com.apple.quicktime.creationdate" {
                     target_key_index = Some(idx);
                     break;
                 }
-                kpos += ksize;
+                kpos = next_kpos;
             }
         } else if kind == b"ilst" {
             ilst_slice = Some(body);
         }
 
-        pos += size;
+        pos = next_pos;
     }
 
     let (Some(key_idx), Some(ilst)) = (target_key_index, ilst_slice) else {
@@ -325,11 +338,14 @@ fn parse_meta_box<R: Read + Seek>(
     };
 
     let mut ipos = 0usize;
-    while ipos + 8 <= ilst.len() {
+    while ipos.checked_add(8).is_some_and(|s| s <= ilst.len()) {
         let size =
             u32::from_be_bytes([ilst[ipos], ilst[ipos + 1], ilst[ipos + 2], ilst[ipos + 3]])
                 as usize;
-        if size < 8 || ipos + size > ilst.len() {
+        let Some(next_ipos) = ipos.checked_add(size) else {
+            break;
+        };
+        if size < 8 || next_ipos > ilst.len() {
             break;
         }
         let item_idx = u32::from_be_bytes([
@@ -339,7 +355,7 @@ fn parse_meta_box<R: Read + Seek>(
             ilst[ipos + 7],
         ]);
         if item_idx == key_idx {
-            let item_body = &ilst[ipos + 8..ipos + size];
+            let item_body = &ilst[ipos + 8..next_ipos];
             if item_body.len() >= 16 && &item_body[4..8] == b"data" {
                 let dsize = u32::from_be_bytes([
                     item_body[0],
@@ -358,6 +374,6 @@ fn parse_meta_box<R: Read + Seek>(
                 }
             }
         }
-        ipos += size;
+        ipos = next_ipos;
     }
 }
