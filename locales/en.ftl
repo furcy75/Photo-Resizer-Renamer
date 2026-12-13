@@ -5,6 +5,7 @@ btn-add-folder = Add folder
 btn-clear = Clear
 btn-sponsor = Sponsor
 btn-check-updates = Updates
+btn-install-update = Update now
 btn-open-release = Open release
 btn-run-apply = Apply changes
 btn-cancel = Cancel
@@ -72,6 +73,8 @@ status-excluded = Excluded
 update-checking = Checking GitHub Releases…
 update-up-to-date = Up to date (v{ $version }).
 update-available = New version v{ $version } available (current: v{ $current }).
+update-downloading = Downloading and verifying SHA-256…
+update-ready = Update verified (SHA-256 OK). Restart required.
 update-error = Failed: { $error }
 
 summary-counts = { $selected }/{ $total } selected · { $renames } ready · { $collisions } collisions · { $unchanged } unchanged

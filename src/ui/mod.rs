@@ -30,8 +30,9 @@ use crate::rename_preview::{
 };
 use crate::ui::icons::{IconKind, icon_button, paint_flag, paint_icon, pill_badge};
 use crate::updater::{
-    CURRENT_VERSION, DistributionKind, RELEASES_PAGE_URL, SPONSOR_URL, UpdateCheckOutcome,
-    UpdateState, check_latest_release, sanitize_release_url,
+    CURRENT_VERSION, DistributionKind, RELEASES_PAGE_URL, ReleaseInfo, SPONSOR_URL,
+    UpdateApplyResult, UpdateCheckOutcome, UpdateState, check_latest_release,
+    download_and_apply_update, sanitize_release_url,
 };
 use crate::wall_clock::{
     DateSource, DateSourcePreference, MediaKind, TimeResolutionConfig, TravelTimeZone,
@@ -57,6 +58,7 @@ enum UpdateEvent {
         silent: bool,
         result: Result<UpdateCheckOutcome, String>,
     },
+    DownloadFinished(Result<UpdateApplyResult, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +189,10 @@ impl PhotoResizerApp {
     }
 
     fn start_update_check(&mut self, silent: bool) {
-        if matches!(self.update_state, UpdateState::Checking) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading
+        ) {
             return;
         }
         if !silent {
@@ -203,7 +208,24 @@ impl PhotoResizerApp {
         });
     }
 
-    fn poll_background_tasks(&mut self) {
+    fn start_update_download(&mut self, release: ReleaseInfo) {
+        if matches!(self.update_state, UpdateState::Downloading) {
+            return;
+        }
+        self.update_state = UpdateState::Downloading;
+        let dist = self.dist;
+        let updates_dir = self.storage.config_dir.join("updates");
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let res =
+                download_and_apply_update(&release, dist, &updates_dir).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::DownloadFinished(res));
+        });
+    }
+
+    fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.update_rx {
             if let Ok(event) = rx.try_recv() {
                 match event {
@@ -228,6 +250,17 @@ impl PhotoResizerApp {
                         if !silent {
                             self.update_state = UpdateState::Error(err);
                         }
+                    }
+                    UpdateEvent::DownloadFinished(Ok(applied)) => {
+                        self.update_state = UpdateState::ReadyToRestart {
+                            path: applied.staged_path,
+                        };
+                        if applied.should_exit_app {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    UpdateEvent::DownloadFinished(Err(err)) => {
+                        self.update_state = UpdateState::Error(err);
                     }
                 }
                 self.update_rx = None;
@@ -658,10 +691,13 @@ impl PhotoResizerApp {
 
 impl eframe::App for PhotoResizerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_background_tasks();
+        self.poll_background_tasks(ctx);
         if self.running_batch.is_some()
             || self.update_rx.is_some()
-            || matches!(self.update_state, UpdateState::Checking)
+            || matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Downloading
+            )
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -726,15 +762,18 @@ impl eframe::App for PhotoResizerApp {
                             let _ = open::that(SPONSOR_URL);
                         }
 
-                        // Check-only Updates button
-                        let checking = matches!(self.update_state, UpdateState::Checking);
+                        // Updates button
+                        let busy = matches!(
+                            self.update_state,
+                            UpdateState::Checking | UpdateState::Downloading
+                        );
                         if icon_button(
                             ui,
                             IconKind::Refresh,
                             &self.translator.t("btn-check-updates"),
                             Color32::from_rgb(37, 99, 235),
                             Color32::WHITE,
-                            !checking,
+                            !busy,
                         )
                         .clicked()
                         {
@@ -1886,6 +1925,8 @@ impl PhotoResizerApp {
     }
 
     fn render_update_banner(&mut self, ui: &mut egui::Ui) {
+        let mut download_release: Option<ReleaseInfo> = None;
+
         match &self.update_state {
             UpdateState::Idle => {}
             UpdateState::Checking => {
@@ -1907,7 +1948,10 @@ impl PhotoResizerApp {
                 );
             }
             UpdateState::Available { release } => {
+                let release_clone = release.clone();
                 let safe_url = sanitize_release_url(&release.html_url);
+                let can_auto_update =
+                    release.asset_download_url.is_some() && release.checksums_url.is_some();
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1921,7 +1965,22 @@ impl PhotoResizerApp {
                         .color(Color32::from_rgb(56, 189, 248))
                         .strong(),
                     );
-                    if ui
+                    if can_auto_update {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(self.translator.t("btn-install-update"))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(COLOR_ACTIVE_GREEN)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            download_release = Some(release_clone);
+                        }
+                    } else if ui
                         .add(
                             egui::Button::new(
                                 RichText::new(self.translator.t("btn-open-release"))
@@ -1935,6 +1994,24 @@ impl PhotoResizerApp {
                     {
                         let _ = open::that(&safe_url);
                     }
+                });
+            }
+            UpdateState::Downloading => {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(self.translator.t("update-downloading"));
+                });
+            }
+            UpdateState::ReadyToRestart { path } => {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(self.translator.t("update-ready"))
+                            .color(Color32::from_rgb(34, 197, 94))
+                            .strong(),
+                    );
+                    ui.monospace(path.display().to_string());
                 });
             }
             UpdateState::Error(err) => {
@@ -1952,6 +2029,10 @@ impl PhotoResizerApp {
                     }
                 });
             }
+        }
+
+        if let Some(rel) = download_release {
+            self.start_update_download(rel);
         }
     }
 }

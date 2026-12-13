@@ -5,6 +5,7 @@ btn-add-folder = Aggiungi cartella
 btn-clear = Svuota
 btn-sponsor = Sponsorizza
 btn-check-updates = Aggiornamenti
+btn-install-update = Aggiorna ora
 btn-open-release = Apri release
 btn-run-apply = Conferma e avvia
 btn-cancel = Annulla
@@ -72,6 +73,8 @@ status-excluded = Escluso
 update-checking = Verifica su GitHub Releases…
 update-up-to-date = Aggiornato (v{ $version }).
 update-available = Nuova versione v{ $version } disponibile (attuale: v{ $current }).
+update-downloading = Download e verifica SHA-256…
+update-ready = Aggiornamento verificato (SHA-256 OK). Riavvio richiesto.
 update-error = Errore: { $error }
 
 summary-counts = { $selected }/{ $total } selezionati · { $renames } pronti · { $collisions } collisioni · { $unchanged } invariati

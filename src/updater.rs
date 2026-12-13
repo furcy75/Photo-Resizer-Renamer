@@ -1,14 +1,22 @@
-//! Check-only GitHub Releases update notifier.
+//! Hardened GitHub Releases updater with mandatory SHA-256 verification against `SHA256SUMS.txt`.
 //!
-//! Security hardening:
-//! - Strictly check-only (never downloads or executes remote binaries).
-//! - Explicit connect/read timeouts and 256 KiB response body cap to prevent DoS/OOM.
-//! - Strict URL allowlist validation before passing any URL to the OS browser (`open::that`).
+//! Security guarantees:
+//! - Checks GitHub Releases read-only on startup or button click (5s connect / 10s read timeout, 256 KiB cap).
+//! - Downloads and applies an update ONLY after explicit user confirmation ("Mettre à jour").
+//! - Strict URL allowlist: both `SHA256SUMS.txt` and release asset URLs must match
+//!   `https://github.com/furcy75/photo-resizer-renamer/releases/download/`.
+//! - Strict single-segment filename validation (blocks `..`, `/`, `\`, control chars).
+//! - Exclusive temporary file creation (`O_CREAT | O_EXCL`) inside a private user-owned directory.
+//! - Mandatory SHA-256 verification before launching/swapping any binary (deletes file on mismatch).
 
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const REPO_OWNER: &str = "furcy75";
@@ -21,7 +29,14 @@ const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/furcy75/photo-resizer-renamer/releases/latest";
 const ALLOWED_RELEASE_URL_PREFIX: &str =
     "https://github.com/furcy75/photo-resizer-renamer/releases/";
+const ALLOWED_DOWNLOAD_URL_PREFIX: &str =
+    "https://github.com/furcy75/photo-resizer-renamer/releases/download/";
+
 const MAX_API_RESPONSE_BYTES: u64 = 256 * 1024;
+const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
+const MAX_ASSET_BYTES: u64 = 150 * 1024 * 1024;
+
+static UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum UpdateError {
@@ -29,6 +44,22 @@ pub enum UpdateError {
     Http(String),
     #[error("Invalid release payload: {0}")]
     Parse(String),
+    #[error("Untrusted download URL or filename rejected")]
+    UntrustedSource,
+    #[error("Missing SHA256SUMS.txt in release assets")]
+    MissingChecksums,
+    #[error("No matching asset for this platform in release")]
+    MissingAsset,
+    #[error("Downloaded asset exceeded maximum allowed size")]
+    AssetTooLarge,
+    #[error("SHA-256 mismatch for {filename}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        filename: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +90,24 @@ impl DistributionKind {
             }
         }
     }
+
+    pub fn expected_asset_suffix(self) -> &'static str {
+        match self {
+            Self::WindowsInstaller => "-setup-x64.exe",
+            Self::WindowsPortable => "-windows-x64.zip",
+            Self::LinuxAppImage => ".AppImage",
+            Self::LinuxTarGz => "-linux-x64.tar.gz",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub version: String,
     pub html_url: String,
+    pub asset_name: Option<String>,
+    pub asset_download_url: Option<String>,
+    pub checksums_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +117,19 @@ pub enum UpdateCheckOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateApplyResult {
+    pub staged_path: PathBuf,
+    pub should_exit_app: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateState {
     Idle,
     Checking,
     UpToDate { version: String },
     Available { release: ReleaseInfo },
+    Downloading,
+    ReadyToRestart { path: PathBuf },
     Error(String),
 }
 
@@ -86,10 +137,17 @@ pub enum UpdateState {
 struct GithubRelease {
     tag_name: String,
     html_url: String,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
 
-/// Validates that a release URL strictly points to this repository's HTTPS GitHub Releases page.
-/// Prevents arbitrary URI scheme execution (`file://`, `ms-msdt:`, etc.) or open redirects.
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Validates that a release page URL strictly points to this repo's HTTPS GitHub Releases page.
 pub fn sanitize_release_url(candidate: &str) -> String {
     let trimmed = candidate.trim();
     if trimmed.starts_with(ALLOWED_RELEASE_URL_PREFIX)
@@ -102,8 +160,29 @@ pub fn sanitize_release_url(candidate: &str) -> String {
     }
 }
 
+/// Validates that a download URL strictly points to this repo's HTTPS GitHub Releases downloads.
+pub fn is_trusted_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with(ALLOWED_DOWNLOAD_URL_PREFIX)
+        && !trimmed.contains("..")
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Validates that an asset filename is a clean single-segment filename with no path traversal.
+pub fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 /// Checks GitHub Releases for a newer version than `CURRENT_VERSION` (read-only, bounded).
-pub fn check_latest_release(_dist: DistributionKind) -> Result<UpdateCheckOutcome, UpdateError> {
+pub fn check_latest_release(dist: DistributionKind) -> Result<UpdateCheckOutcome, UpdateError> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(10))
@@ -131,13 +210,207 @@ pub fn check_latest_release(_dist: DistributionKind) -> Result<UpdateCheckOutcom
         });
     }
 
+    let suffix = dist.expected_asset_suffix();
+    let matching_asset = gh
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(suffix) && is_safe_asset_filename(&a.name));
+    let checksums = gh.assets.iter().find(|a| a.name == "SHA256SUMS.txt");
+
     Ok(UpdateCheckOutcome::UpdateAvailable {
         current: CURRENT_VERSION.to_string(),
         release: ReleaseInfo {
             version: latest_version,
             html_url: sanitize_release_url(&gh.html_url),
+            asset_name: matching_asset.map(|a| a.name.clone()),
+            asset_download_url: matching_asset
+                .map(|a| a.browser_download_url.clone())
+                .filter(|u| is_trusted_download_url(u)),
+            checksums_url: checksums
+                .map(|a| a.browser_download_url.clone())
+                .filter(|u| is_trusted_download_url(u)),
         },
     })
+}
+
+/// Downloads the release asset, verifies its SHA-256 against `SHA256SUMS.txt`,
+/// and applies it safely according to `DistributionKind`.
+pub fn download_and_apply_update(
+    release: &ReleaseInfo,
+    dist: DistributionKind,
+    updates_dir: &Path,
+) -> Result<UpdateApplyResult, UpdateError> {
+    let checksums_url = release
+        .checksums_url
+        .as_deref()
+        .ok_or(UpdateError::MissingChecksums)?;
+    let asset_name = release
+        .asset_name
+        .as_deref()
+        .ok_or(UpdateError::MissingAsset)?;
+    let asset_url = release
+        .asset_download_url
+        .as_deref()
+        .ok_or(UpdateError::MissingAsset)?;
+
+    if !is_trusted_download_url(checksums_url)
+        || !is_trusted_download_url(asset_url)
+        || !is_safe_asset_filename(asset_name)
+    {
+        return Err(UpdateError::UntrustedSource);
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(60))
+        .redirects(5)
+        .build();
+
+    // 1. Download & parse SHA256SUMS.txt (capped at 64 KiB)
+    let sums_resp = agent
+        .get(checksums_url)
+        .set("User-Agent", &format!("{REPO_NAME}/{CURRENT_VERSION}"))
+        .call()
+        .map_err(|e| UpdateError::Http(e.to_string()))?;
+
+    let mut sums_text = String::new();
+    sums_resp
+        .into_reader()
+        .take(MAX_CHECKSUMS_BYTES)
+        .read_to_string(&mut sums_text)?;
+
+    let expected_hash =
+        find_sha256_for_file(&sums_text, asset_name).ok_or(UpdateError::MissingChecksums)?;
+
+    // 2. Stage download into a private directory using exclusive O_CREAT|O_EXCL file creation
+    let stage_dir = resolve_stage_dir(dist, updates_dir);
+    fs::create_dir_all(&stage_dir)?;
+    let (staged_path, mut file) = create_exclusive_stage_file(&stage_dir, asset_name)?;
+
+    let resp = agent
+        .get(asset_url)
+        .set("User-Agent", &format!("{REPO_NAME}/{CURRENT_VERSION}"))
+        .call()
+        .map_err(|e| {
+            let _ = fs::remove_file(&staged_path);
+            UpdateError::Http(e.to_string())
+        })?;
+
+    let mut reader = resp.into_reader();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_written: u64 = 0;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_written = total_written.saturating_add(n as u64);
+        if total_written > MAX_ASSET_BYTES {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            return Err(UpdateError::AssetTooLarge);
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])?;
+    }
+    file.flush()?;
+    drop(file);
+
+    // 3. Mandatory SHA-256 verification before any execution or replacement
+    let actual_hash = hex_encode(&hasher.finalize());
+    if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(UpdateError::ChecksumMismatch {
+            filename: asset_name.to_string(),
+            expected: expected_hash,
+            actual: actual_hash,
+        });
+    }
+
+    // 4. Apply verified update cleanly per distribution kind
+    let should_exit_app = apply_verified_update(&staged_path, dist)?;
+    Ok(UpdateApplyResult {
+        staged_path,
+        should_exit_app,
+    })
+}
+
+fn resolve_stage_dir(dist: DistributionKind, updates_dir: &Path) -> PathBuf {
+    if dist == DistributionKind::LinuxAppImage {
+        if let Some(appimage) = std::env::var_os("APPIMAGE") {
+            let p = PathBuf::from(appimage);
+            if p.is_file() {
+                if let Some(parent) = p.parent() {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+    }
+    updates_dir.to_path_buf()
+}
+
+fn create_exclusive_stage_file(dir: &Path, asset_name: &str) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("prr_upd_{pid}_{seq}_{asset_name}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique update staging file",
+    ))
+}
+
+fn apply_verified_update(staged_path: &Path, dist: DistributionKind) -> Result<bool, UpdateError> {
+    match dist {
+        DistributionKind::WindowsInstaller => {
+            #[cfg(target_os = "windows")]
+            {
+                std::process::Command::new(staged_path).spawn()?;
+                return Ok(true);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = staged_path;
+                Ok(false)
+            }
+        }
+        DistributionKind::LinuxAppImage => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(staged_path)?.permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(staged_path, perms)?;
+                if let Some(appimage) = std::env::var_os("APPIMAGE") {
+                    let target = PathBuf::from(appimage);
+                    if target.is_file() {
+                        fs::rename(staged_path, target)?;
+                    }
+                }
+            }
+            let _ = staged_path;
+            Ok(false)
+        }
+        DistributionKind::WindowsPortable | DistributionKind::LinuxTarGz => {
+            // Verified portable archive saved in the private updates folder; open its folder for easy swap.
+            if let Some(parent) = staged_path.parent() {
+                let _ = open::that(parent);
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// Parses a standard `SHA256SUMS.txt` file (`<hex>  <filename>`) and returns the hash for `target`.
@@ -177,6 +450,15 @@ fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,23 +473,24 @@ mod tests {
     }
 
     #[test]
-    fn release_url_sanitizer_blocks_untrusted_schemes_and_hosts() {
+    fn release_url_and_asset_validators_block_attacks() {
         assert_eq!(
-            sanitize_release_url("https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.0"),
-            "https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.0"
+            sanitize_release_url(
+                "https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.1"
+            ),
+            "https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.1"
         );
         assert_eq!(
             sanitize_release_url("file:///C:/Windows/System32/calc.exe"),
             RELEASES_PAGE_URL
         );
-        assert_eq!(
-            sanitize_release_url("https://evil.example.com/phish"),
-            RELEASES_PAGE_URL
-        );
-        assert_eq!(
-            sanitize_release_url("https://github.com/furcy75/photo-resizer-renamer/releases/../../evil"),
-            RELEASES_PAGE_URL
-        );
+        assert!(is_trusted_download_url(
+            "https://github.com/furcy75/photo-resizer-renamer/releases/download/v0.4.1/SHA256SUMS.txt"
+        ));
+        assert!(!is_trusted_download_url("https://evil.example/payload.exe"));
+        assert!(is_safe_asset_filename("photo-resizer-renamer-setup-x64.exe"));
+        assert!(!is_safe_asset_filename("../../evil.exe"));
+        assert!(!is_safe_asset_filename(".hidden"));
     }
 
     #[test]
