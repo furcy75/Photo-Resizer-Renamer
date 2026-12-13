@@ -16,6 +16,23 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/furcy75/photo-resizer-renamer/ci.yml?branch=main)](https://github.com/furcy75/photo-resizer-renamer/actions)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%99%A5-db2777?logo=githubsponsors)](https://github.com/sponsors/furcy75)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshot-dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="screenshot-light.jpg">
+    <img alt="Vorschau von Photo Resizer & Renamer" src="screenshot-dark.jpg" width="100%">
+  </picture>
+</p>
+
+<details>
+<summary>Beide Designs anzeigen (Dunkel & Hell)</summary>
+
+| Dunkles Design | Helles Design |
+| :---: | :---: |
+| ![Dunkles Design](screenshot-dark.jpg) | ![Helles Design](screenshot-light.jpg) |
+
+</details>
+
 ---
 
 ## Highlights
