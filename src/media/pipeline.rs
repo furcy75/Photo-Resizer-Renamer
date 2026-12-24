@@ -416,6 +416,26 @@ fn create_exclusive_temp_file(dir: &Path, prefix: &str) -> std::io::Result<(Path
     ))
 }
 
+/// Copies `src` to `dst` via an exclusive temporary file (`O_CREAT | O_EXCL`) in `dst`'s
+/// directory followed by `atomic_replace`, preventing symlink-following overwrites.
+fn atomic_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let (tmp_path, mut out_file) = create_exclusive_temp_file(parent, ".prr_copy")?;
+    let mut in_file = File::open(src)?;
+    if let Err(e) = std::io::copy(&mut in_file, &mut out_file) {
+        drop(out_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(out_file);
+    if let Err(e) = atomic_replace(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn atomic_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -569,7 +589,7 @@ pub fn execute_batch(
                 let res = if in_place {
                     fs::rename(src, dst).map(|_| ())
                 } else {
-                    fs::copy(src, dst).map(|_| ())
+                    atomic_copy_file(src, dst)
                 };
                 match res {
                     Ok(()) => report.ok_count += 1,

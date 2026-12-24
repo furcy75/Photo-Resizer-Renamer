@@ -10,10 +10,10 @@
 
 **Redimensiona, comprime y renombra tus fotos y vídeos 100 % sin conexión — usando la hora local exacta del lugar de captura, nunca la zona horaria de tu PC.**
 
-[![Latest Release](https://img.shields.io/github/v/release/furcy75/photo-resizer-renamer?sort=semver)](https://github.com/furcy75/photo-resizer-renamer/releases/latest)
-[![Total Downloads](https://img.shields.io/github/downloads/furcy75/photo-resizer-renamer/total)](https://github.com/furcy75/photo-resizer-renamer/releases)
-[![License: MIT](https://img.shields.io/github/license/furcy75/photo-resizer-renamer)](../LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/furcy75/photo-resizer-renamer/ci.yml?branch=main)](https://github.com/furcy75/photo-resizer-renamer/actions)
+[![Latest Release](https://img.shields.io/github/v/release/furcy75/Photo-Resizer-Renamer?sort=semver)](https://github.com/furcy75/Photo-Resizer-Renamer/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/furcy75/Photo-Resizer-Renamer/total)](https://github.com/furcy75/Photo-Resizer-Renamer/releases)
+[![License: MIT](https://img.shields.io/github/license/furcy75/Photo-Resizer-Renamer)](../LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/furcy75/Photo-Resizer-Renamer/ci.yml?branch=main)](https://github.com/furcy75/Photo-Resizer-Renamer/actions)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%99%A5-db2777?logo=githubsponsors)](https://github.com/sponsors/furcy75)
 
 <p align="center">
@@ -55,7 +55,7 @@
 | **Linux (x64)** | `photo-resizer-renamer-x86_64.AppImage` | **Autónomo y portátil**: `chmod +x` y ejecutar |
 | **Linux (x64)** | `photo-resizer-renamer-linux-x64.tar.gz` | Archivo portátil ligero sin capa AppImage |
 
-Descarga siempre la última versión junto con `SHA256SUMS.txt` desde [GitHub Releases](https://github.com/furcy75/photo-resizer-renamer/releases/latest).
+Descarga siempre la última versión junto con `SHA256SUMS.txt` desde [GitHub Releases](https://github.com/furcy75/Photo-Resizer-Renamer/releases/latest).
 
 ---
 
@@ -79,7 +79,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ## Compilar y apoyar
 
 ```bash
-git clone https://github.com/furcy75/photo-resizer-renamer.git
+git clone https://github.com/furcy75/Photo-Resizer-Renamer.git
 cd photo-resizer-renamer
 cargo test && cargo run --release
 ```

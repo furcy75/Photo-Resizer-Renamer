@@ -296,7 +296,7 @@ pub fn plan_atomic_renames(rows: &[PreviewRow]) -> Vec<AtomicRenameStep> {
             let parent = src.parent().unwrap_or_else(|| Path::new("."));
             let orig_name = file_name_string(&src);
             temp_counter += 1;
-            let tmp_path = parent.join(format!(".prr_tmp_{temp_counter}_{orig_name}"));
+            let pid = std::process::id(); let tmp_path = parent.join(format!(".prr_tmp_{pid}_{temp_counter}_{orig_name}"));
 
             steps.push(AtomicRenameStep {
                 from: src,

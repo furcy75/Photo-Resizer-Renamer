@@ -1,11 +1,11 @@
 [package]
 name = "photo-resizer-renamer"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Offline photo resizer, compressor, and timezone-safe media renamer (Windows & Linux)"
 license = "MIT"
-repository = "https://github.com/furcy75/photo-resizer-renamer"
+repository = "https://github.com/furcy75/Photo-Resizer-Renamer"
 readme = "README.md"
 keywords = ["photo", "resizer", "renamer", "exif", "egui"]
 categories = ["multimedia::images", "gui"]
