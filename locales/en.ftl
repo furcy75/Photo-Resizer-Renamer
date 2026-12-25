@@ -21,6 +21,7 @@ preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm · UTC)
 preset-pixel-compact = Pixel without PXL_ (YYYYMMDD_HHMMSSmmm · UTC)
 pixel-utc-note = Pixel naming uses UTC timestamps.
 preset-compact = YYYYMMDD_HHMMSS
+preset-compact-ms = YYYYMMDD_HHMMSSmmm (local capture time)
 preset-readable = YYYY_MM_DD_HH_MM_SS
 
 label-date-source = Date source

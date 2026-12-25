@@ -38,4 +38,4 @@ Name: "{autoprograms}\Photo Resizer & Renamer"; Filename: "{app}\photo-resizer-r
 Name: "{autodesktop}\Photo Resizer & Renamer"; Filename: "{app}\photo-resizer-renamer.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\photo-resizer-renamer.exe"; Description: "{cm:LaunchProgram,Photo Resizer & Renamer}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\photo-resizer-renamer.exe"; Description: "{cm:LaunchProgram,Photo Resizer & Renamer}"; Flags: nowait postinstall

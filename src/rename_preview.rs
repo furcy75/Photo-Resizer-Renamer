@@ -25,6 +25,8 @@ pub enum RenamePreset {
     PixelCompact,
     /// Compact without prefix: `YYYYMMDD_HHMMSS` (e.g. `20260714_184205.jpg`).
     Compact,
+    /// Compact with milliseconds in capture-location local time: `YYYYMMDD_HHMMSSmmm` (e.g. `20260714_184205412.jpg`).
+    CompactMs,
     /// Readable without forced counter: `YYYY_MM_DD_HH_MM_SS` (e.g. `2026_07_14_18_42_05.jpg`).
     /// Collision suffix (`_1`, `_2`…) is only added when a real collision occurs.
     Readable,
@@ -148,6 +150,10 @@ pub fn build_rename_preview(
                 )
             }
             RenamePreset::Compact => format_with_ext(&wc.format_compact(), &ext),
+            RenamePreset::CompactMs => format_with_ext(
+                &format!("{}{:03}", wc.format_compact(), rt.subsec_ms.min(999)),
+                &ext,
+            ),
             RenamePreset::Readable => format_with_ext(&wc.format_readable(), &ext),
         };
 
@@ -366,6 +372,7 @@ pub fn format_stem_for_preset(wc: WallClock, preset: RenamePreset) -> String {
         RenamePreset::PixelPxl => format!("PXL_{}000", wc.format_compact()),
         RenamePreset::PixelCompact => format!("{}000", wc.format_compact()),
         RenamePreset::Compact => wc.format_compact(),
+        RenamePreset::CompactMs => format!("{}000", wc.format_compact()),
         RenamePreset::Readable => wc.format_readable(),
     }
 }
@@ -452,6 +459,11 @@ mod tests {
         let rows_pxl_compact = build_rename_preview(&inputs, RenamePreset::PixelCompact, &cfg);
         assert_eq!(rows_pxl_compact[0].resolved_target_name, "20260714_094205412.jpg");
         assert_eq!(rows_pxl_compact[1].resolved_target_name, "20260714_094212000.mp4");
+
+        // Toggle to CompactMs (YYYYMMDD_HHMMSSmmm in Tokyo capture-location local time, NOT PC time)
+        let rows_compact_ms = build_rename_preview(&inputs, RenamePreset::CompactMs, &cfg);
+        assert_eq!(rows_compact_ms[0].resolved_target_name, "20260714_184205412.jpg");
+        assert_eq!(rows_compact_ms[1].resolved_target_name, "20260714_184212000.mp4");
     }
 
     #[test]

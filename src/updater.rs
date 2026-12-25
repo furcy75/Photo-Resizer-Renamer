@@ -77,10 +77,14 @@ impl DistributionKind {
     pub fn detect(portable_mode: bool) -> Self {
         #[cfg(target_os = "windows")]
         {
-            if portable_mode {
-                Self::WindowsPortable
-            } else {
+            let has_uninstaller = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("unins000.exe").is_file()))
+                .unwrap_or(false);
+            if !portable_mode && has_uninstaller {
                 Self::WindowsInstaller
+            } else {
+                Self::WindowsPortable
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -501,12 +505,11 @@ fn apply_verified_update(staged_path: &Path, dist: DistributionKind) -> Result<b
         DistributionKind::WindowsInstaller => {
             #[cfg(target_os = "windows")]
             {
-                // Run Inno Setup silently, close app cleanly, and automatically relaunch new version.
+                // Run Inno Setup silently with progress bar, close app, and relaunch automatically.
                 std::process::Command::new(staged_path)
                     .args([
-                        "/VERYSILENT",
+                        "/SILENT",
                         "/SP-",
-                        "/SUPPRESSMSGBOXES",
                         "/NORESTART",
                         "/CLOSEAPPLICATIONS",
                         "/RESTARTAPPLICATIONS",
@@ -531,13 +534,30 @@ fn apply_verified_update(staged_path: &Path, dist: DistributionKind) -> Result<b
                 let _ = fs::remove_file(staged_path);
 
                 let pid = std::process::id();
+                let backup_exe = exe_dir.join(format!(".prr_bak_{pid}.exe"));
                 let script = format!(
                     "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
-                     Start-Sleep -Milliseconds 300; \
-                     Move-Item -LiteralPath {new_q} -Destination {cur_q} -Force; \
-                     Start-Process -FilePath {cur_q}",
+                     $ok = $false; \
+                     for ($i = 0; $i -lt 30; $i++) {{ \
+                       try {{ \
+                         if (Test-Path -LiteralPath {cur_q}) {{ Move-Item -LiteralPath {cur_q} -Destination {bak_q} -Force -ErrorAction Stop }}; \
+                         Move-Item -LiteralPath {new_q} -Destination {cur_q} -Force -ErrorAction Stop; \
+                         if (Test-Path -LiteralPath {bak_q}) {{ Remove-Item -LiteralPath {bak_q} -Force -ErrorAction SilentlyContinue }}; \
+                         $ok = $true; break \
+                       }} catch {{ \
+                         if ((-not (Test-Path -LiteralPath {cur_q})) -and (Test-Path -LiteralPath {bak_q})) {{ \
+                           Move-Item -LiteralPath {bak_q} -Destination {cur_q} -Force -ErrorAction SilentlyContinue \
+                         }}; \
+                         Start-Sleep -Milliseconds 500 \
+                       }} \
+                     }}; \
+                     if ($ok -and (Test-Path -LiteralPath {cur_q})) {{ \
+                       Start-Process -FilePath {cur_q} -WorkingDirectory {dir_q} \
+                     }}",
                     new_q = ps_single_quote(&new_exe),
                     cur_q = ps_single_quote(&current_exe),
+                    bak_q = ps_single_quote(&backup_exe),
+                    dir_q = ps_single_quote(exe_dir),
                 );
                 let encoded = encode_powershell_utf16le_base64(&script);
                 std::process::Command::new("powershell.exe")

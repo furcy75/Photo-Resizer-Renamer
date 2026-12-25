@@ -662,6 +662,7 @@ impl PhotoResizerApp {
             RenamePreset::PixelPxl => "PXL_YYYYMMDD_HHMMSSmmm (UTC)".to_string(),
             RenamePreset::PixelCompact => "YYYYMMDD_HHMMSSmmm (UTC)".to_string(),
             RenamePreset::Compact => "YYYYMMDD_HHMMSS".to_string(),
+            RenamePreset::CompactMs => "YYYYMMDD_HHMMSSmmm".to_string(),
             RenamePreset::Readable => "YYYY_MM_DD_HH_MM_SS".to_string(),
         }
     }
@@ -1198,6 +1199,13 @@ impl PhotoResizerApp {
                         &mut self.rename_preset,
                         RenamePreset::Compact,
                         self.translator.t("preset-compact"),
+                    )
+                    .changed();
+                changed |= ui
+                    .radio_value(
+                        &mut self.rename_preset,
+                        RenamePreset::CompactMs,
+                        self.translator.t("preset-compact-ms"),
                     )
                     .changed();
                 changed |= ui
