@@ -25,11 +25,15 @@ pub enum RenamePreset {
     PixelCompact,
     /// Compact without prefix: `YYYYMMDD_HHMMSS` (e.g. `20260714_184205.jpg`).
     Compact,
+    /// Compact without prefix in UTC: `YYYYMMDD_HHMMSS` (e.g. `20260714_094205.jpg`).
+    CompactUtc,
     /// Compact with milliseconds in capture-location local time: `YYYYMMDD_HHMMSSmmm` (e.g. `20260714_184205412.jpg`).
     CompactMs,
     /// Readable without forced counter: `YYYY_MM_DD_HH_MM_SS` (e.g. `2026_07_14_18_42_05.jpg`).
     /// Collision suffix (`_1`, `_2`…) is only added when a real collision occurs.
     Readable,
+    /// Readable in UTC without forced counter: `YYYY_MM_DD_HH_MM_SS`.
+    ReadableUtc,
 }
 
 /// Explicit skip reasons surfaced in preview & logs.
@@ -150,11 +154,19 @@ pub fn build_rename_preview(
                 )
             }
             RenamePreset::Compact => format_with_ext(&wc.format_compact(), &ext),
+            RenamePreset::CompactUtc => {
+                let utc_wc = rt.utc_wall_clock().unwrap_or(wc);
+                format_with_ext(&utc_wc.format_compact(), &ext)
+            }
             RenamePreset::CompactMs => format_with_ext(
                 &format!("{}{:03}", wc.format_compact(), rt.subsec_ms.min(999)),
                 &ext,
             ),
             RenamePreset::Readable => format_with_ext(&wc.format_readable(), &ext),
+            RenamePreset::ReadableUtc => {
+                let utc_wc = rt.utc_wall_clock().unwrap_or(wc);
+                format_with_ext(&utc_wc.format_readable(), &ext)
+            }
         };
 
         let candidate_path = input.target_dir.join(&base_name);
@@ -371,9 +383,9 @@ pub fn format_stem_for_preset(wc: WallClock, preset: RenamePreset) -> String {
         RenamePreset::CameraImg => format!("IMG_{}", wc.format_compact()),
         RenamePreset::PixelPxl => format!("PXL_{}000", wc.format_compact()),
         RenamePreset::PixelCompact => format!("{}000", wc.format_compact()),
-        RenamePreset::Compact => wc.format_compact(),
+        RenamePreset::Compact | RenamePreset::CompactUtc => wc.format_compact(),
         RenamePreset::CompactMs => format!("{}000", wc.format_compact()),
-        RenamePreset::Readable => wc.format_readable(),
+        RenamePreset::Readable | RenamePreset::ReadableUtc => wc.format_readable(),
     }
 }
 
@@ -470,6 +482,12 @@ mod tests {
         let rows_compact_ms = build_rename_preview(&inputs, RenamePreset::CompactMs, &cfg);
         assert_eq!(rows_compact_ms[0].resolved_target_name, "20260714_184205412.jpg");
         assert_eq!(rows_compact_ms[1].resolved_target_name, "20260714_184212000.mp4");
+
+        // Toggle to CompactUtc and ReadableUtc (exact UTC)
+        let rows_compact_utc = build_rename_preview(&inputs, RenamePreset::CompactUtc, &cfg);
+        assert_eq!(rows_compact_utc[0].resolved_target_name, "20260714_094205.jpg");
+        let rows_readable_utc = build_rename_preview(&inputs, RenamePreset::ReadableUtc, &cfg);
+        assert_eq!(rows_readable_utc[0].resolved_target_name, "2026_07_14_09_42_05.jpg");
     }
 
     #[test]

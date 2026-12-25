@@ -22,6 +22,7 @@ pub enum IconKind {
     ResizeArrows,
     Photo,
     Video,
+    Convert,
 }
 
 /// Paints a crisp 3:2 vector flag icon for the given language.
@@ -236,6 +237,19 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 color,
                 Stroke::NONE,
             ));
+        }
+        IconKind::Convert => {
+            // Opposing horizontal arrows (⇄)
+            let y1 = c.y - h * 0.20;
+            let y2 = c.y + h * 0.20;
+            let x1 = rect.min.x + w * 0.14;
+            let x2 = rect.max.x - w * 0.14;
+            painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y1)], s);
+            painter.line_segment([Pos2::new(x2, y1), Pos2::new(x2 - 4.0, y1 - 3.5)], s);
+            painter.line_segment([Pos2::new(x2, y1), Pos2::new(x2 - 4.0, y1 + 3.5)], s);
+            painter.line_segment([Pos2::new(x2, y2), Pos2::new(x1, y2)], s);
+            painter.line_segment([Pos2::new(x1, y2), Pos2::new(x1 + 4.0, y2 - 3.5)], s);
+            painter.line_segment([Pos2::new(x1, y2), Pos2::new(x1 + 4.0, y2 + 3.5)], s);
         }
     }
 }

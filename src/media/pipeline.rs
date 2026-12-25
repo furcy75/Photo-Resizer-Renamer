@@ -90,6 +90,8 @@ pub struct ImageProcessConfig {
     pub preserve_mtime: bool,
     /// Preserve EXIF & ICC metadata tags when converting/resizing (e.g. HEIC -> JPG).
     pub preserve_metadata: bool,
+    /// Automatically convert HEIC/HEIF files to JPEG while leaving other formats untouched.
+    pub convert_heic_to_jpg: bool,
 }
 
 impl Default for ImageProcessConfig {
@@ -107,13 +109,25 @@ impl Default for ImageProcessConfig {
             keep_original_if_larger: true,
             preserve_mtime: true,
             preserve_metadata: true,
+            convert_heic_to_jpg: false,
         }
     }
 }
 
 impl ImageProcessConfig {
     pub fn is_transform_active(&self) -> bool {
-        self.resize_mode != ResizeMode::None || self.output_format != OutputFormat::Original
+        self.resize_mode != ResizeMode::None || self.output_format != OutputFormat::Original || self.convert_heic_to_jpg
+    }
+
+    pub fn should_transform_file(&self, path: &Path) -> bool {
+        if self.resize_mode != ResizeMode::None || self.output_format != OutputFormat::Original {
+            return true;
+        }
+        if self.convert_heic_to_jpg {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            return matches!(ext.as_str(), "heic" | "heif");
+        }
+        false
     }
 
     pub fn apply_global_preset(preset: GlobalPreset) -> (Self, RenamePreset) {
@@ -342,8 +356,10 @@ pub fn process_single_image(
     }
 
     let new_size = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    let src_ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let dst_ext = dst.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let same_dims_and_format =
-        (new_w, new_h) == (orig_w, orig_h) && cfg.output_format == OutputFormat::Original;
+        (new_w, new_h) == (orig_w, orig_h) && cfg.output_format == OutputFormat::Original && src_ext == dst_ext;
 
     if cfg.keep_original_if_larger && same_dims_and_format && new_size >= orig_size && orig_size > 0
     {
@@ -589,7 +605,7 @@ pub fn execute_batch(
         let is_video = item.row.media_kind == MediaKind::Video;
         let is_anim = !is_video && is_animated_image(src);
 
-        if is_video || is_anim || !img_cfg.is_transform_active() {
+        if is_video || is_anim || !img_cfg.should_transform_file(src) {
             if is_anim && img_cfg.is_transform_active() {
                 report.skipped_animated += 1;
             }

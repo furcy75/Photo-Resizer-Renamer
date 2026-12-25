@@ -96,6 +96,7 @@ pub struct PhotoResizerApp {
 
     // Visual operation toggles (green when active, gray when disabled)
     pub enable_rename: bool,
+    pub enable_convert: bool,
     pub enable_resize: bool,
 
     // Renaming & time settings
@@ -150,6 +151,7 @@ impl PhotoResizerApp {
             translator: Translator::new(lang),
             dark_mode,
             enable_rename: true,
+            enable_convert: false,
             enable_resize: false,
             rename_preset: RenamePreset::CameraImg,
             manual_time_edit: false,
@@ -176,16 +178,15 @@ impl PhotoResizerApp {
     }
 
     fn effective_image_config(&self) -> ImageProcessConfig {
-        if self.enable_resize {
-            self.image_config.clone()
-        } else {
-            ImageProcessConfig {
-                resize_mode: ResizeMode::None,
-                output_format: OutputFormat::Original,
-                preserve_mtime: self.image_config.preserve_mtime,
-                ..ImageProcessConfig::default()
-            }
+        let mut cfg = self.image_config.clone();
+        if !self.enable_resize {
+            cfg.resize_mode = ResizeMode::None;
         }
+        if !self.enable_convert {
+            cfg.output_format = OutputFormat::Original;
+            cfg.convert_heic_to_jpg = false;
+        }
+        cfg
     }
 
     fn start_update_check(&mut self, silent: bool) {
@@ -439,6 +440,8 @@ impl PhotoResizerApp {
             if inp.raw_timestamp.media_kind == MediaKind::Image {
                 if let Some(ext_override) = eff_img.output_format.extension_override() {
                     inp.output_extension = ext_override.to_string();
+                } else if eff_img.convert_heic_to_jpg && matches!(inp.output_extension.as_str(), "heic" | "heif") {
+                    inp.output_extension = "jpg".to_string();
                 }
             }
 
@@ -459,17 +462,19 @@ impl PhotoResizerApp {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| row.original_name.clone());
                 let ext = if row.media_kind == MediaKind::Image {
-                    eff_img
-                        .output_format
-                        .extension_override()
-                        .map(str::to_string)
-                        .or_else(|| {
-                            row.source_path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|s| s.to_ascii_lowercase())
-                        })
-                        .unwrap_or_default()
+                    let src_ext = row
+                        .source_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if let Some(ov) = eff_img.output_format.extension_override() {
+                        ov.to_string()
+                    } else if eff_img.convert_heic_to_jpg && matches!(src_ext.as_str(), "heic" | "heif") {
+                        "jpg".to_string()
+                    } else {
+                        src_ext
+                    }
                 } else {
                     row.source_path
                         .extension()
@@ -580,9 +585,9 @@ impl PhotoResizerApp {
         }
         self.refresh_preview_if_needed();
 
-        if !self.enable_rename && !self.enable_resize {
+        if !self.enable_rename && !self.enable_convert && !self.enable_resize {
             self.last_action_message = Some((
-                "Activez « Renommage » ou « Redimensionnement & Compression ».".to_string(),
+                "Activez « Renommage », « Conversion » ou « Redimensionnement & Compression ».".to_string(),
                 true,
             ));
             return;
@@ -663,8 +668,25 @@ impl PhotoResizerApp {
             RenamePreset::PixelPxl => self.translator.t("preset-pixel-pxl"),
             RenamePreset::PixelCompact => self.translator.t("preset-pixel-compact"),
             RenamePreset::Compact => self.translator.t("preset-compact"),
+            RenamePreset::CompactUtc => self.translator.t("preset-compact-utc"),
             RenamePreset::CompactMs => self.translator.t("preset-compact-ms"),
             RenamePreset::Readable => self.translator.t("preset-readable"),
+            RenamePreset::ReadableUtc => self.translator.t("preset-readable-utc"),
+        }
+    }
+
+    fn convert_summary(&self) -> String {
+        if !self.enable_convert {
+            return self.translator.t("op-inactive");
+        }
+        match self.image_config.output_format {
+            OutputFormat::Original if self.image_config.convert_heic_to_jpg => {
+                format!("HEIC → JPG (Q{})", self.image_config.quality)
+            }
+            OutputFormat::Original => self.translator.t("format-original"),
+            OutputFormat::WebP => "→ WebP".to_string(),
+            OutputFormat::Jpeg => format!("→ JPEG (Q{})", self.image_config.quality),
+            OutputFormat::Png => "→ PNG".to_string(),
         }
     }
 
@@ -672,23 +694,15 @@ impl PhotoResizerApp {
         if !self.enable_resize {
             return self.translator.t("op-inactive");
         }
-        let dim = match self.image_config.resize_mode {
-            ResizeMode::MaxSide | ResizeMode::None => {
-                format!("Max {} px", self.image_config.max_side_px)
-            }
+        match self.image_config.resize_mode {
+            ResizeMode::None => self.translator.t("resize-none"),
+            ResizeMode::MaxSide => format!("Max {} px", self.image_config.max_side_px),
             ResizeMode::Percentage => format!("{}%", self.image_config.percentage),
             ResizeMode::FitBox => format!(
                 "{}×{} px",
                 self.image_config.box_width_px, self.image_config.box_height_px
             ),
-        };
-        let fmt = match self.image_config.output_format {
-            OutputFormat::Original => self.translator.t("format-original"),
-            OutputFormat::WebP => "WebP".to_string(),
-            OutputFormat::Jpeg => format!("JPEG Q{}", self.image_config.quality),
-            OutputFormat::Png => "PNG".to_string(),
-        };
-        format!("{dim} · {fmt}")
+        }
     }
 }
 
@@ -1150,6 +1164,26 @@ impl PhotoResizerApp {
         }
         ui.add_space(5.0);
 
+        let conv_title = self.translator.t("section-convert");
+        let conv_sub = self.convert_summary();
+        if self.render_operation_card(
+            ui,
+            IconKind::Convert,
+            &conv_title,
+            &conv_sub,
+            self.enable_convert,
+        ) {
+            self.enable_convert = !self.enable_convert;
+            if self.enable_convert
+                && !self.image_config.convert_heic_to_jpg
+                && self.image_config.output_format == OutputFormat::Original
+            {
+                self.image_config.convert_heic_to_jpg = true;
+            }
+            self.preview_dirty = true;
+        }
+        ui.add_space(5.0);
+
         let res_title = self.translator.t("section-resize");
         let res_sub = self.resize_summary();
         if self.render_operation_card(
@@ -1179,7 +1213,9 @@ impl PhotoResizerApp {
                     (RenamePreset::CameraImg, "preset-camera-img"),
                     (RenamePreset::PixelPxl, "preset-pixel-pxl"),
                     (RenamePreset::Readable, "preset-readable"),
+                    (RenamePreset::ReadableUtc, "preset-readable-utc"),
                     (RenamePreset::Compact, "preset-compact"),
+                    (RenamePreset::CompactUtc, "preset-compact-utc"),
                     (RenamePreset::CompactMs, "preset-compact-ms"),
                     (RenamePreset::PixelCompact, "preset-pixel-compact"),
                 ] {
@@ -1190,7 +1226,7 @@ impl PhotoResizerApp {
 
                 if matches!(
                     self.rename_preset,
-                    RenamePreset::PixelPxl | RenamePreset::PixelCompact
+                    RenamePreset::PixelPxl | RenamePreset::PixelCompact | RenamePreset::CompactUtc | RenamePreset::ReadableUtc
                 ) {
                     ui.add_space(4.0);
                     ui.label(
@@ -1331,7 +1367,97 @@ impl PhotoResizerApp {
             });
         }
 
-        // ── 2. RESIZE & COMPRESSION DETAILS CARD ──
+        // ── 2. DEDICATED CONVERSION DETAILS CARD ──
+        if self.enable_convert {
+            card(ui, &mut |ui| {
+                ui.label(RichText::new(self.translator.t("section-convert")).strong());
+                ui.add_space(4.0);
+
+                let mut changed = false;
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.convert_heic_to_jpg,
+                        self.translator.t("label-convert-heic-jpg"),
+                    )
+                    .changed();
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(self.translator.t("label-format"));
+                    egui::ComboBox::from_id_salt("output_format_combo")
+                        .selected_text(match self.image_config.output_format {
+                            OutputFormat::Original => self.translator.t("format-original"),
+                            OutputFormat::WebP => "WebP".to_string(),
+                            OutputFormat::Jpeg => "JPEG".to_string(),
+                            OutputFormat::Png => "PNG".to_string(),
+                        })
+                        .show_ui(ui, |ui| {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::Original,
+                                    self.translator.t("format-original"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::WebP,
+                                    "WebP",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::Jpeg,
+                                    "JPEG",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.image_config.output_format,
+                                    OutputFormat::Png,
+                                    "PNG",
+                                )
+                                .changed();
+                        });
+                });
+
+                if self.image_config.convert_heic_to_jpg
+                    || matches!(
+                        self.image_config.output_format,
+                        OutputFormat::Jpeg | OutputFormat::Original
+                    )
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(self.translator.t("label-quality"));
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.image_config.quality, 10..=100))
+                            .changed();
+                    });
+                }
+
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.preserve_metadata,
+                        self.translator.t("label-preserve-metadata"),
+                    )
+                    .changed();
+
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.preserve_mtime,
+                        self.translator.t("label-preserve-mtime"),
+                    )
+                    .changed();
+
+                if changed {
+                    self.preview_dirty = true;
+                }
+            });
+        }
+
+        // ── 3. RESIZE & COMPRESSION DETAILS CARD ──
         if self.enable_resize {
             card(ui, &mut |ui| {
                 ui.label(RichText::new(self.translator.t("section-resize")).strong());
@@ -1340,7 +1466,7 @@ impl PhotoResizerApp {
                 let mut changed = false;
                 egui::ComboBox::from_id_salt("resize_mode_combo")
                     .selected_text(match self.image_config.resize_mode {
-                        ResizeMode::MaxSide | ResizeMode::None => {
+                        ResizeMode::None | ResizeMode::MaxSide => {
                             self.translator.t("resize-max-side")
                         }
                         ResizeMode::Percentage => self.translator.t("resize-percentage"),
@@ -1372,7 +1498,7 @@ impl PhotoResizerApp {
                     });
 
                 match self.image_config.resize_mode {
-                    ResizeMode::MaxSide | ResizeMode::None => {
+                    ResizeMode::None | ResizeMode::MaxSide => {
                         ui.horizontal(|ui| {
                             ui.label(self.translator.t("resize-max-side"));
                             changed |= ui
@@ -1425,73 +1551,26 @@ impl PhotoResizerApp {
                     )
                     .changed();
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(self.translator.t("label-format"));
-                    egui::ComboBox::from_id_salt("output_format_combo")
-                        .selected_text(match self.image_config.output_format {
-                            OutputFormat::Original => self.translator.t("format-original"),
-                            OutputFormat::WebP => "WebP".to_string(),
-                            OutputFormat::Jpeg => "JPEG".to_string(),
-                            OutputFormat::Png => "PNG".to_string(),
-                        })
-                        .show_ui(ui, |ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.image_config.output_format,
-                                    OutputFormat::Original,
-                                    self.translator.t("format-original"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.image_config.output_format,
-                                    OutputFormat::WebP,
-                                    "WebP",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.image_config.output_format,
-                                    OutputFormat::Jpeg,
-                                    "JPEG",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.image_config.output_format,
-                                    OutputFormat::Png,
-                                    "PNG",
-                                )
-                                .changed();
-                        });
-                });
-
-                if matches!(
-                    self.image_config.output_format,
-                    OutputFormat::Jpeg | OutputFormat::Original
-                ) {
+                if !self.enable_convert {
                     ui.horizontal(|ui| {
                         ui.label(self.translator.t("label-quality"));
                         changed |= ui
                             .add(egui::Slider::new(&mut self.image_config.quality, 10..=100))
                             .changed();
                     });
+                    changed |= ui
+                        .checkbox(
+                            &mut self.image_config.preserve_metadata,
+                            self.translator.t("label-preserve-metadata"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.image_config.preserve_mtime,
+                            self.translator.t("label-preserve-mtime"),
+                        )
+                        .changed();
                 }
-
-                changed |= ui
-                    .checkbox(
-                        &mut self.image_config.preserve_metadata,
-                        self.translator.t("label-preserve-metadata"),
-                    )
-                    .changed();
-
-                changed |= ui
-                    .checkbox(
-                        &mut self.image_config.preserve_mtime,
-                        self.translator.t("label-preserve-mtime"),
-                    )
-                    .changed();
 
                 changed |= ui
                     .checkbox(

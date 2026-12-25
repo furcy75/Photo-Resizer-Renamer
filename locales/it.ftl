@@ -21,8 +21,10 @@ preset-pixel-pxl = PXL_YYYYMMDD_HHMMSSmmm (UTC)
 preset-pixel-compact = YYYYMMDD_HHMMSSmmm (UTC)
 pixel-utc-note = Questo formato utilizza l'ora UTC.
 preset-compact = YYYYMMDD_HHMMSS (ora locale)
+preset-compact-utc = YYYYMMDD_HHMMSS (UTC)
 preset-compact-ms = YYYYMMDD_HHMMSSmmm (ora locale)
 preset-readable = YYYY_MM_DD_HH_MM_SS (ora locale)
+preset-readable-utc = YYYY_MM_DD_HH_MM_SS (UTC)
 
 label-date-source = Fonte data
 date-source-auto = Automatico (EXIF / video)
@@ -91,3 +93,6 @@ date-source-mvhd = Video — MP4/MOV (mvhd)
 date-source-created = Data creazione file (ctime)
 label-date-fallback = Fallback automatico se il campo manca
 label-preserve-metadata = Mantieni metadati (EXIF / ICC)
+resize-none = Nessuno (solo conversione)
+label-convert-heic-jpg = Converti HEIC/HEIF in JPG (mantieni EXIF)
+section-convert = Conversione
