@@ -81,3 +81,5 @@ update-ready = Actualización verificada (SHA-256 OK). Reinicio requerido.
 update-error = Error: { $error }
 
 summary-counts = { $selected }/{ $total } seleccionados · { $renames } listos · { $collisions } colisiones · { $unchanged } sin cambios
+open-photo = Clic para abrir la foto
+open-video = Clic para abrir el vídeo

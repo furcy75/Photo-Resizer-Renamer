@@ -1831,21 +1831,26 @@ impl PhotoResizerApp {
                     });
 
                     table_row.col(|ui| {
-                        let (icon, kind_bg, tooltip) = match row.media_kind {
+                        let (icon, kind_bg, tip_key) = match row.media_kind {
                             MediaKind::Image => {
-                                (IconKind::Photo, Color32::from_rgb(37, 99, 235), "Photo")
+                                (IconKind::Photo, Color32::from_rgb(37, 99, 235), "open-photo")
                             }
                             MediaKind::Video => {
-                                (IconKind::Video, Color32::from_rgb(147, 51, 234), "Vidéo")
+                                (IconKind::Video, Color32::from_rgb(147, 51, 234), "open-video")
                             }
                         };
-                        let bg = if checked {
+                        let (badge_rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(26.0, 20.0), Sense::click());
+                        let base_bg = if checked {
                             kind_bg
                         } else {
                             kind_bg.gamma_multiply(0.35)
                         };
-                        let (badge_rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(26.0, 20.0), Sense::hover());
+                        let bg = if resp.hovered() {
+                            base_bg.gamma_multiply(1.18)
+                        } else {
+                            base_bg
+                        };
                         if ui.is_rect_visible(badge_rect) {
                             ui.painter()
                                 .rect_filled(badge_rect, CornerRadius::same(5), bg);
@@ -1856,7 +1861,12 @@ impl PhotoResizerApp {
                                 Color32::WHITE,
                             );
                         }
-                        resp.on_hover_text(tooltip);
+                        let resp = resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(self.translator.t(tip_key));
+                        if resp.clicked() && row.source_path.is_file() {
+                            let _ = open::that(&row.source_path);
+                        }
                     });
 
                     table_row.col(|ui| {
