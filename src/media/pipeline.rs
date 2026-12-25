@@ -92,6 +92,8 @@ pub struct ImageProcessConfig {
     pub preserve_metadata: bool,
     /// Automatically convert HEIC/HEIF files to JPEG while leaving other formats untouched.
     pub convert_heic_to_jpg: bool,
+    /// Automatically convert PNG files to JPEG while leaving other formats untouched.
+    pub convert_png_to_jpg: bool,
 }
 
 impl Default for ImageProcessConfig {
@@ -110,22 +112,33 @@ impl Default for ImageProcessConfig {
             preserve_mtime: true,
             preserve_metadata: true,
             convert_heic_to_jpg: false,
+            convert_png_to_jpg: false,
         }
     }
 }
 
 impl ImageProcessConfig {
     pub fn is_transform_active(&self) -> bool {
-        self.resize_mode != ResizeMode::None || self.output_format != OutputFormat::Original || self.convert_heic_to_jpg
+        self.resize_mode != ResizeMode::None
+            || self.output_format != OutputFormat::Original
+            || self.convert_heic_to_jpg
+            || self.convert_png_to_jpg
     }
 
     pub fn should_transform_file(&self, path: &Path) -> bool {
         if self.resize_mode != ResizeMode::None || self.output_format != OutputFormat::Original {
             return true;
         }
-        if self.convert_heic_to_jpg {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            return matches!(ext.as_str(), "heic" | "heif");
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if self.convert_heic_to_jpg && matches!(ext.as_str(), "heic" | "heif") {
+            return true;
+        }
+        if self.convert_png_to_jpg && ext == "png" {
+            return true;
         }
         false
     }

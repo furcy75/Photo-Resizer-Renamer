@@ -96,3 +96,4 @@ label-preserve-metadata = Metadaten behalten (EXIF / ICC)
 resize-none = Keine (nur Konvertierung)
 label-convert-heic-jpg = HEIC/HEIF in JPG umwandeln (EXIF behalten)
 section-convert = Konvertierung
+label-convert-png-jpg = PNG in JPG umwandeln

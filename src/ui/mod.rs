@@ -185,6 +185,7 @@ impl PhotoResizerApp {
         if !self.enable_convert {
             cfg.output_format = OutputFormat::Original;
             cfg.convert_heic_to_jpg = false;
+            cfg.convert_png_to_jpg = false;
         }
         cfg
     }
@@ -440,7 +441,10 @@ impl PhotoResizerApp {
             if inp.raw_timestamp.media_kind == MediaKind::Image {
                 if let Some(ext_override) = eff_img.output_format.extension_override() {
                     inp.output_extension = ext_override.to_string();
-                } else if eff_img.convert_heic_to_jpg && matches!(inp.output_extension.as_str(), "heic" | "heif") {
+                } else if (eff_img.convert_heic_to_jpg
+                    && matches!(inp.output_extension.as_str(), "heic" | "heif"))
+                    || (eff_img.convert_png_to_jpg && inp.output_extension == "png")
+                {
                     inp.output_extension = "jpg".to_string();
                 }
             }
@@ -470,7 +474,10 @@ impl PhotoResizerApp {
                         .unwrap_or_default();
                     if let Some(ov) = eff_img.output_format.extension_override() {
                         ov.to_string()
-                    } else if eff_img.convert_heic_to_jpg && matches!(src_ext.as_str(), "heic" | "heif") {
+                    } else if (eff_img.convert_heic_to_jpg
+                        && matches!(src_ext.as_str(), "heic" | "heif"))
+                        || (eff_img.convert_png_to_jpg && src_ext == "png")
+                    {
                         "jpg".to_string()
                     } else {
                         src_ext
@@ -490,8 +497,8 @@ impl PhotoResizerApp {
                 row.base_target_name = target_name.clone();
                 row.resolved_target_name = target_name.clone();
                 row.resolved_target_path = row.target_dir.join(&target_name);
-                row.status =
-                    if row.source_path == row.resolved_target_path && !eff_img.is_transform_active()
+                row.status = if row.source_path == row.resolved_target_path
+                    && !eff_img.should_transform_file(&row.source_path)
                     {
                         PreviewStatus::Unchanged
                     } else {
@@ -680,8 +687,16 @@ impl PhotoResizerApp {
             return self.translator.t("op-inactive");
         }
         match self.image_config.output_format {
+            OutputFormat::Original
+                if self.image_config.convert_heic_to_jpg && self.image_config.convert_png_to_jpg =>
+            {
+                format!("HEIC / PNG → JPG (Q{})", self.image_config.quality)
+            }
             OutputFormat::Original if self.image_config.convert_heic_to_jpg => {
                 format!("HEIC → JPG (Q{})", self.image_config.quality)
+            }
+            OutputFormat::Original if self.image_config.convert_png_to_jpg => {
+                format!("PNG → JPG (Q{})", self.image_config.quality)
             }
             OutputFormat::Original => self.translator.t("format-original"),
             OutputFormat::WebP => "→ WebP".to_string(),
@@ -1176,6 +1191,7 @@ impl PhotoResizerApp {
             self.enable_convert = !self.enable_convert;
             if self.enable_convert
                 && !self.image_config.convert_heic_to_jpg
+                && !self.image_config.convert_png_to_jpg
                 && self.image_config.output_format == OutputFormat::Original
             {
                 self.image_config.convert_heic_to_jpg = true;
@@ -1380,6 +1396,12 @@ impl PhotoResizerApp {
                         self.translator.t("label-convert-heic-jpg"),
                     )
                     .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.convert_png_to_jpg,
+                        self.translator.t("label-convert-png-jpg"),
+                    )
+                    .changed();
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1424,6 +1446,7 @@ impl PhotoResizerApp {
                 });
 
                 if self.image_config.convert_heic_to_jpg
+                    || self.image_config.convert_png_to_jpg
                     || matches!(
                         self.image_config.output_format,
                         OutputFormat::Jpeg | OutputFormat::Original
