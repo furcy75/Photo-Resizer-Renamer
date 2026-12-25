@@ -1,9 +1,9 @@
 <p align="center">
-  <strong>🇫🇷 Français</strong> ·
-  <a href="docs/README.en.md">🇬🇧 English</a> ·
-  <a href="docs/README.es.md">🇪🇸 Español</a> ·
-  <a href="docs/README.de.md">🇩🇪 Deutsch</a> ·
-  <a href="docs/README.it.md">🇮🇹 Italiano</a>
+  <strong><img src="docs/flags/fr.svg" width="18" height="12" alt="FR"> Français</strong> ·
+  <a href="docs/README.en.md"><img src="docs/flags/gb.svg" width="18" height="12" alt="EN"> English</a> ·
+  <a href="docs/README.es.md"><img src="docs/flags/es.svg" width="18" height="12" alt="ES"> Español</a> ·
+  <a href="docs/README.de.md"><img src="docs/flags/de.svg" width="18" height="12" alt="DE"> Deutsch</a> ·
+  <a href="docs/README.it.md"><img src="docs/flags/it.svg" width="18" height="12" alt="IT"> Italiano</a>
 </p>
 
 # Photo Resizer & Renamer
@@ -42,7 +42,7 @@
 - **Source de date au choix** : automatique (EXIF / QuickTime / MP4 `mvhd`), date du fichier (`mtime`) ou date extraite du nom de fichier (WhatsApp, Pixel…).
 - **Redimensionnement & compression rapides (SIMD Lanczos3)** : côté max, pourcentage, boîte L × H, non-agrandissement, conversion WebP / JPEG / PNG, correction d'orientation EXIF (1–8), protection des GIF/WebP animés et conservation `mtime`.
 - **Aperçu en direct ultra-clair** : colonnes redimensionnables et triables, autosize sur le **Chemin final**, icônes Photo / Vidéo, coche par fichier et boutons rapides d'exclusion (*Exclure vidéos*, *collisions*, *inchangés*, *mtime*).
-- **5 langues intégrées** (🇫🇷 🇬🇧 🇪🇸 🇩🇪 🇮🇹) avec bascule instantanée, thème clair/sombre et **mises à jour vérifiées par SHA-256** en un clic.
+- **5 langues intégrées** (<img src="docs/flags/fr.svg" width="18" height="12" alt="FR"> <img src="docs/flags/gb.svg" width="18" height="12" alt="EN"> <img src="docs/flags/es.svg" width="18" height="12" alt="ES"> <img src="docs/flags/de.svg" width="18" height="12" alt="DE"> <img src="docs/flags/it.svg" width="18" height="12" alt="IT">) avec bascule instantanée, thème clair/sombre et **mises à jour vérifiées par SHA-256** en un clic.
 
 ---
 

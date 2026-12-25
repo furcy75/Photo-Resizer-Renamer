@@ -1,9 +1,9 @@
 <p align="center">
-  <a href="../README.md">🇫🇷 Français</a> ·
-  <strong>🇬🇧 English</strong> ·
-  <a href="README.es.md">🇪🇸 Español</a> ·
-  <a href="README.de.md">🇩🇪 Deutsch</a> ·
-  <a href="README.it.md">🇮🇹 Italiano</a>
+  <a href="../README.md"><img src="flags/fr.svg" width="18" height="12" alt="FR"> Français</a> ·
+  <strong><img src="flags/gb.svg" width="18" height="12" alt="EN"> English</strong> ·
+  <a href="README.es.md"><img src="flags/es.svg" width="18" height="12" alt="ES"> Español</a> ·
+  <a href="README.de.md"><img src="flags/de.svg" width="18" height="12" alt="DE"> Deutsch</a> ·
+  <a href="README.it.md"><img src="flags/it.svg" width="18" height="12" alt="IT"> Italiano</a>
 </p>
 
 # Photo Resizer & Renamer
@@ -42,7 +42,7 @@
 - **Flexible date sources**: Automatic (EXIF / QuickTime / MP4 `mvhd`), File date (`mtime`), or Date extracted from the filename (WhatsApp, Pixel…).
 - **Fast SIMD resizing & compression (Lanczos3)**: max side, percentage, fit box W × H, no-upscale guard, WebP / JPEG / PNG output, EXIF orientation (1–8) baked into pixels, animated GIF/WebP protection, and `mtime` preservation.
 - **Live preview table**: resizable & sortable columns, auto-sized **Final path**, Photo/Video vector icons, per-file checkboxes, and quick-exclude buttons (*Exclude videos*, *collisions*, *unchanged*, *mtime*).
-- **5 built-in languages** (🇫🇷 🇬🇧 🇪🇸 🇩🇪 🇮🇹) with instant switching, dark/light theme, and **SHA-256 verified one-click updates**.
+- **5 built-in languages** (<img src="flags/fr.svg" width="18" height="12" alt="FR"> <img src="flags/gb.svg" width="18" height="12" alt="EN"> <img src="flags/es.svg" width="18" height="12" alt="ES"> <img src="flags/de.svg" width="18" height="12" alt="DE"> <img src="flags/it.svg" width="18" height="12" alt="IT">) with instant switching, dark/light theme, and **SHA-256 verified one-click updates**.
 
 ---
 

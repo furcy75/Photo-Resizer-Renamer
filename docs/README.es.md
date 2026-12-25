@@ -1,9 +1,9 @@
 <p align="center">
-  <a href="../README.md">🇫🇷 Français</a> ·
-  <a href="README.en.md">🇬🇧 English</a> ·
-  <strong>🇪🇸 Español</strong> ·
-  <a href="README.de.md">🇩🇪 Deutsch</a> ·
-  <a href="README.it.md">🇮🇹 Italiano</a>
+  <a href="../README.md"><img src="flags/fr.svg" width="18" height="12" alt="FR"> Français</a> ·
+  <a href="README.en.md"><img src="flags/gb.svg" width="18" height="12" alt="EN"> English</a> ·
+  <strong><img src="flags/es.svg" width="18" height="12" alt="ES"> Español</strong> ·
+  <a href="README.de.md"><img src="flags/de.svg" width="18" height="12" alt="DE"> Deutsch</a> ·
+  <a href="README.it.md"><img src="flags/it.svg" width="18" height="12" alt="IT"> Italiano</a>
 </p>
 
 # Photo Resizer & Renamer
@@ -42,7 +42,7 @@
 - **Fuente de fecha configurable**: Automático (EXIF / QuickTime / MP4 `mvhd`), Fecha del archivo (`mtime`) o Fecha extraída del nombre de archivo (WhatsApp, Pixel…).
 - **Redimensionado y compresión SIMD (Lanczos3)**: lado máx., porcentaje, caja An × Al, protección contra ampliación, salida WebP / JPEG / PNG, corrección de orientación EXIF (1–8), protección de GIF/WebP animados y conservación de `mtime`.
 - **Vista previa en directo**: columnas redimensionables y ordenables, ajuste automático de **Ruta final**, iconos de Foto/Vídeo, casilla por archivo y botones rápidos de exclusión.
-- **5 idiomas integrados** (🇫🇷 🇬🇧 🇪🇸 🇩🇪 🇮🇹), tema claro/oscuro y **actualizaciones verificadas por SHA-256** en un clic.
+- **5 idiomas integrados** (<img src="flags/fr.svg" width="18" height="12" alt="FR"> <img src="flags/gb.svg" width="18" height="12" alt="EN"> <img src="flags/es.svg" width="18" height="12" alt="ES"> <img src="flags/de.svg" width="18" height="12" alt="DE"> <img src="flags/it.svg" width="18" height="12" alt="IT">), tema claro/oscuro y **actualizaciones verificadas por SHA-256** en un clic.
 
 ---
 
