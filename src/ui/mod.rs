@@ -411,6 +411,7 @@ impl PhotoResizerApp {
         } else {
             TimeResolutionConfig {
                 date_source_pref: self.time_config.date_source_pref,
+                date_source_fallback: self.time_config.date_source_fallback,
                 ..TimeResolutionConfig::default()
             }
         };
@@ -1172,49 +1173,20 @@ impl PhotoResizerApp {
                 ui.label(RichText::new(self.translator.t("section-presets")).strong());
                 ui.add_space(4.0);
 
+                // Presets ordered strictly alphabetically (A -> Z)
                 let mut changed = false;
-                changed |= ui
-                    .radio_value(
-                        &mut self.rename_preset,
-                        RenamePreset::CameraImg,
-                        self.translator.t("preset-camera-img"),
-                    )
-                    .changed();
-                changed |= ui
-                    .radio_value(
-                        &mut self.rename_preset,
-                        RenamePreset::PixelPxl,
-                        self.translator.t("preset-pixel-pxl"),
-                    )
-                    .changed();
-                changed |= ui
-                    .radio_value(
-                        &mut self.rename_preset,
-                        RenamePreset::PixelCompact,
-                        self.translator.t("preset-pixel-compact"),
-                    )
-                    .changed();
-                changed |= ui
-                    .radio_value(
-                        &mut self.rename_preset,
-                        RenamePreset::Compact,
-                        self.translator.t("preset-compact"),
-                    )
-                    .changed();
-                changed |= ui
-                    .radio_value(
-                        &mut self.rename_preset,
-                        RenamePreset::CompactMs,
-                        self.translator.t("preset-compact-ms"),
-                    )
-                    .changed();
-                changed |= ui
-                    .radio_value(
-                        &mut self.rename_preset,
-                        RenamePreset::Readable,
-                        self.translator.t("preset-readable"),
-                    )
-                    .changed();
+                for (preset, key) in [
+                    (RenamePreset::CameraImg, "preset-camera-img"),
+                    (RenamePreset::PixelPxl, "preset-pixel-pxl"),
+                    (RenamePreset::Readable, "preset-readable"),
+                    (RenamePreset::Compact, "preset-compact"),
+                    (RenamePreset::CompactMs, "preset-compact-ms"),
+                    (RenamePreset::PixelCompact, "preset-pixel-compact"),
+                ] {
+                    changed |= ui
+                        .radio_value(&mut self.rename_preset, preset, self.translator.t(key))
+                        .changed();
+                }
 
                 if matches!(
                     self.rename_preset,
@@ -1231,38 +1203,49 @@ impl PhotoResizerApp {
 
                 ui.add_space(6.0);
                 ui.label(self.translator.t("label-date-source"));
+                let date_source_key = |pref: DateSourcePreference| match pref {
+                    DateSourcePreference::Auto => "date-source-auto",
+                    DateSourcePreference::ExifOriginal => "date-source-exif-orig",
+                    DateSourcePreference::ExifDigitized => "date-source-exif-dig",
+                    DateSourcePreference::ExifModified => "date-source-exif-mod",
+                    DateSourcePreference::QuickTime => "date-source-qt",
+                    DateSourcePreference::Mp4Mvhd => "date-source-mvhd",
+                    DateSourcePreference::FilenameDate => "date-source-filename",
+                    DateSourcePreference::FileMtime => "date-source-file",
+                    DateSourcePreference::FileCreated => "date-source-created",
+                };
                 egui::ComboBox::from_id_salt("date_source_pref_combo")
-                    .selected_text(match self.time_config.date_source_pref {
-                        DateSourcePreference::Auto => self.translator.t("date-source-auto"),
-                        DateSourcePreference::FileMtime => self.translator.t("date-source-file"),
-                        DateSourcePreference::FilenameDate => {
-                            self.translator.t("date-source-filename")
-                        }
-                    })
+                    .selected_text(self.translator.t(date_source_key(self.time_config.date_source_pref)))
                     .width(ui.available_width() - 8.0)
                     .show_ui(ui, |ui| {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.time_config.date_source_pref,
-                                DateSourcePreference::Auto,
-                                self.translator.t("date-source-auto"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.time_config.date_source_pref,
-                                DateSourcePreference::FileMtime,
-                                self.translator.t("date-source-file"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.time_config.date_source_pref,
-                                DateSourcePreference::FilenameDate,
-                                self.translator.t("date-source-filename"),
-                            )
-                            .changed();
+                        for pref in [
+                            DateSourcePreference::Auto,
+                            DateSourcePreference::ExifOriginal,
+                            DateSourcePreference::ExifDigitized,
+                            DateSourcePreference::ExifModified,
+                            DateSourcePreference::QuickTime,
+                            DateSourcePreference::Mp4Mvhd,
+                            DateSourcePreference::FilenameDate,
+                            DateSourcePreference::FileMtime,
+                            DateSourcePreference::FileCreated,
+                        ] {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.time_config.date_source_pref,
+                                    pref,
+                                    self.translator.t(date_source_key(pref)),
+                                )
+                                .changed();
+                        }
                     });
+                if self.time_config.date_source_pref != DateSourcePreference::Auto {
+                    changed |= ui
+                        .checkbox(
+                            &mut self.time_config.date_source_fallback,
+                            self.translator.t("label-date-fallback"),
+                        )
+                        .changed();
+                }
 
                 // Manual time / timezone editing integrated inside Renaming card
                 ui.add_space(6.0);
@@ -1495,6 +1478,13 @@ impl PhotoResizerApp {
                             .changed();
                     });
                 }
+
+                changed |= ui
+                    .checkbox(
+                        &mut self.image_config.preserve_metadata,
+                        self.translator.t("label-preserve-metadata"),
+                    )
+                    .changed();
 
                 changed |= ui
                     .checkbox(
@@ -1908,12 +1898,13 @@ impl PhotoResizerApp {
                         let src_badge = row.resolved_time.source.badge();
                         let src_bg = match row.resolved_time.source {
                             DateSource::ExifDateTimeOriginal
-                            | DateSource::ExifDateTimeDigitized => Color32::from_rgb(20, 83, 45),
+                            | DateSource::ExifDateTimeDigitized
+                            | DateSource::ExifDateTime => Color32::from_rgb(20, 83, 45),
                             DateSource::QuickTimeCreationDate | DateSource::Mp4MvhdUtc => {
                                 Color32::from_rgb(30, 58, 138)
                             }
                             DateSource::Filename => Color32::from_rgb(14, 116, 144),
-                            DateSource::Mtime => Color32::from_rgb(180, 83, 9),
+                            DateSource::Mtime | DateSource::FileCreated => Color32::from_rgb(180, 83, 9),
                             _ => Color32::from_rgb(71, 85, 105),
                         };
                         pill_badge(ui, src_badge, src_bg, Color32::WHITE);

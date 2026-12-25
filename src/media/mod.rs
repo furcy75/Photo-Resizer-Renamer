@@ -28,7 +28,7 @@ pub fn classify_extension(path: &Path) -> ClassifiedMedia {
     };
 
     match ext.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" | "gif" => ClassifiedMedia::Image,
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" | "gif" | "heic" | "heif" => ClassifiedMedia::Image,
         "mp4" | "mov" | "mkv" | "avi" | "webm" => ClassifiedMedia::Video,
         "pdf" => ClassifiedMedia::Skipped(SkipReason::PdfExcluded),
         "svg" => ClassifiedMedia::Skipped(SkipReason::SvgIgnored),

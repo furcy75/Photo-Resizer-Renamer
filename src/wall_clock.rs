@@ -144,37 +144,52 @@ impl fmt::Display for WallClock {
 pub enum DateSource {
     ExifDateTimeOriginal,
     ExifDateTimeDigitized,
+    ExifDateTime,
     QuickTimeCreationDate,
     Mp4MvhdUtc,
     Mp4MvhdLocal,
     Filename,
     Mtime,
+    FileCreated,
     None,
 }
 
 impl DateSource {
     pub fn badge(self) -> &'static str {
         match self {
-            Self::ExifDateTimeOriginal | Self::ExifDateTimeDigitized => "EXIF",
+            Self::ExifDateTimeOriginal | Self::ExifDateTimeDigitized | Self::ExifDateTime => "EXIF",
             Self::QuickTimeCreationDate => "QuickTime",
             Self::Mp4MvhdUtc | Self::Mp4MvhdLocal => "mvhd",
             Self::Filename => "Nom",
             Self::Mtime => "mtime",
+            Self::FileCreated => "ctime",
             Self::None => "—",
         }
     }
 }
 
-/// Controls which date source is preferred when building target filenames.
+/// Controls which date field(s) are preferred when building target filenames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DateSourcePreference {
-    /// Automatic priority: EXIF / QuickTime / MP4 mvhd, then filesystem mtime.
+    /// Automatic priority: EXIF -> QuickTime -> MP4 mvhd -> mtime.
     #[default]
     Auto,
-    /// Always use the file's filesystem modification date (`mtime`).
-    FileMtime,
-    /// Prefer a date parsed from the original filename (falls back to `mtime`).
+    /// EXIF `DateTimeOriginal` (capture date).
+    ExifOriginal,
+    /// EXIF `DateTimeDigitized`.
+    ExifDigitized,
+    /// EXIF `DateTime` (IFD0 modification date).
+    ExifModified,
+    /// Video QuickTime `com.apple.quicktime.creationdate`.
+    QuickTime,
+    /// Video MP4/MOV `mvhd` atom.
+    Mp4Mvhd,
+    /// Date extracted from the original filename.
     FilenameDate,
+    /// Filesystem modification date (`mtime`).
+    FileMtime,
+    /// Filesystem creation date (`created` / birth time).
+    FileCreated,
 }
 
 /// Explains how the offset applied to a UTC timestamp (or recorded as a hint) was obtained.
@@ -221,8 +236,10 @@ impl TravelTimeZone {
 /// Configuration controlling how timestamps are resolved in memory for a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeResolutionConfig {
-    /// Preferred date source (`Auto`, `FileMtime`, or `FilenameDate`).
+    /// Preferred date source field.
     pub date_source_pref: DateSourcePreference,
+    /// When true and a specific field is missing on a file, fall back to automatic priority.
+    pub date_source_fallback: bool,
     /// Fallback timezone when no proximity anchor exists (and always for `mtime`).
     pub travel_tz: TravelTimeZone,
     /// When `true`, MP4/MOV `mvhd.creation_time` is treated as already written in local wall-clock
@@ -241,6 +258,7 @@ impl Default for TimeResolutionConfig {
     fn default() -> Self {
         Self {
             date_source_pref: DateSourcePreference::Auto,
+            date_source_fallback: true,
             travel_tz: TravelTimeZone::Utc,
             mvhd_is_already_local: false,
             photo_no_offset_shift_hours: 0,
@@ -260,6 +278,10 @@ pub struct RawMediaTimestamp {
     pub exif_datetime: Option<WallClock>,
     /// `true` if `exif_datetime` came from `DateTimeDigitized` rather than `DateTimeOriginal`.
     pub exif_is_digitized: bool,
+    /// EXIF `DateTimeDigitized` stored separately for explicit field selection.
+    pub exif_digitized: Option<WallClock>,
+    /// EXIF `DateTime` (IFD0 modification date) stored separately for explicit field selection.
+    pub exif_modified: Option<WallClock>,
     /// EXIF `OffsetTimeOriginal` (or `OffsetTimeDigitized`).
     /// Never used to reconvert `exif_datetime`; only used as a timezone hint & proximity anchor.
     pub exif_offset_hint: Option<Offset>,
@@ -275,6 +297,8 @@ pub struct RawMediaTimestamp {
     pub subsec_ms: u16,
     /// Filesystem modification time (`mtime`) as UTC timestamp.
     pub mtime_utc: Option<Timestamp>,
+    /// Filesystem creation time (`created` / birth time) as UTC timestamp.
+    pub created_utc: Option<Timestamp>,
 }
 
 impl RawMediaTimestamp {
@@ -384,62 +408,142 @@ fn resolve_single_inner(
         MediaKind::Video => config.video_shift_hours,
     };
 
-    // Explicit preference: force filesystem modification date (`mtime`)
-    if config.date_source_pref == DateSourcePreference::FileMtime {
-        if let Some(mtime_utc) = item.mtime_utc {
-            let zoned = mtime_utc.to_zoned(travel_tz.clone());
-            let wc = WallClock::from_datetime(zoned.datetime());
-            return ResolvedTime {
+    // Explicit single-field selection with optional fallback to Auto cascade
+    if config.date_source_pref != DateSourcePreference::Auto {
+        let explicit = match config.date_source_pref {
+            DateSourcePreference::Auto => None,
+            DateSourcePreference::ExifOriginal => {
+                if !item.exif_is_digitized {
+                    item.exif_datetime.map(|wc| {
+                        let shift = if item.media_kind == MediaKind::Image && item.exif_offset_hint.is_none() {
+                            config.photo_no_offset_shift_hours
+                        } else {
+                            0
+                        };
+                        ResolvedTime {
+                            wall_clock: Some(wc.shift_hours(shift)),
+                            subsec_ms: 0,
+                            source: DateSource::ExifDateTimeOriginal,
+                            applied_offset: item.exif_offset_hint,
+                            offset_source: if item.exif_offset_hint.is_some() { OffsetSource::Embedded } else { OffsetSource::None },
+                            manual_shift_hours: shift,
+                        }
+                    })
+                } else {
+                    None
+                }
+            }
+            DateSourcePreference::ExifDigitized => {
+                item.exif_digitized
+                    .or_else(|| if item.exif_is_digitized { item.exif_datetime } else { None })
+                    .map(|wc| ResolvedTime {
+                        wall_clock: Some(wc.shift_hours(manual_shift)),
+                        subsec_ms: 0,
+                        source: DateSource::ExifDateTimeDigitized,
+                        applied_offset: item.exif_offset_hint,
+                        offset_source: if item.exif_offset_hint.is_some() { OffsetSource::Embedded } else { OffsetSource::None },
+                        manual_shift_hours: manual_shift,
+                    })
+            }
+            DateSourcePreference::ExifModified => item.exif_modified.map(|wc| ResolvedTime {
                 wall_clock: Some(wc.shift_hours(manual_shift)),
                 subsec_ms: 0,
-                source: DateSource::Mtime,
-                applied_offset: Some(zoned.offset()),
-                offset_source: OffsetSource::TravelTimeZone,
+                source: DateSource::ExifDateTime,
+                applied_offset: item.exif_offset_hint,
+                offset_source: if item.exif_offset_hint.is_some() { OffsetSource::Embedded } else { OffsetSource::None },
                 manual_shift_hours: manual_shift,
-            };
-        }
-        return ResolvedTime {
-            wall_clock: None,
-            subsec_ms: 0,
-            source: DateSource::None,
-            applied_offset: None,
-            offset_source: OffsetSource::None,
-            manual_shift_hours: 0,
-        };
-    }
-
-    // Explicit preference: extract date from the original filename (fallback to `mtime`)
-    if config.date_source_pref == DateSourcePreference::FilenameDate {
-        if let Some(wc) = item.filename_wall_clock {
-            return ResolvedTime {
+            }),
+            DateSourcePreference::QuickTime => item.quicktime_wall_clock.map(|wc| ResolvedTime {
+                wall_clock: Some(wc.shift_hours(manual_shift)),
+                subsec_ms: 0,
+                source: DateSource::QuickTimeCreationDate,
+                applied_offset: item.quicktime_offset_hint,
+                offset_source: if item.quicktime_offset_hint.is_some() { OffsetSource::Embedded } else { OffsetSource::None },
+                manual_shift_hours: manual_shift,
+            }),
+            DateSourcePreference::Mp4Mvhd => item.mvhd_utc.map(|mvhd_utc| {
+                if config.mvhd_is_already_local {
+                    let wc = WallClock::from_datetime(Offset::UTC.to_datetime(mvhd_utc));
+                    ResolvedTime {
+                        wall_clock: Some(wc.shift_hours(manual_shift)),
+                        subsec_ms: 0,
+                        source: DateSource::Mp4MvhdLocal,
+                        applied_offset: None,
+                        offset_source: OffsetSource::None,
+                        manual_shift_hours: manual_shift,
+                    }
+                } else if let Some((offset, delta_seconds)) =
+                    find_nearest_anchor(mvhd_utc, anchors, proximity_window_secs)
+                {
+                    let wc = WallClock::from_datetime(offset.to_datetime(mvhd_utc));
+                    ResolvedTime {
+                        wall_clock: Some(wc.shift_hours(manual_shift)),
+                        subsec_ms: 0,
+                        source: DateSource::Mp4MvhdUtc,
+                        applied_offset: Some(offset),
+                        offset_source: OffsetSource::ProximityInferred { delta_seconds },
+                        manual_shift_hours: manual_shift,
+                    }
+                } else {
+                    let zoned = mvhd_utc.to_zoned(travel_tz.clone());
+                    let wc = WallClock::from_datetime(zoned.datetime());
+                    ResolvedTime {
+                        wall_clock: Some(wc.shift_hours(manual_shift)),
+                        subsec_ms: 0,
+                        source: DateSource::Mp4MvhdUtc,
+                        applied_offset: Some(zoned.offset()),
+                        offset_source: OffsetSource::TravelTimeZone,
+                        manual_shift_hours: manual_shift,
+                    }
+                }
+            }),
+            DateSourcePreference::FilenameDate => item.filename_wall_clock.map(|wc| ResolvedTime {
                 wall_clock: Some(wc.shift_hours(manual_shift)),
                 subsec_ms: 0,
                 source: DateSource::Filename,
                 applied_offset: None,
                 offset_source: OffsetSource::None,
                 manual_shift_hours: manual_shift,
-            };
-        }
-        if let Some(mtime_utc) = item.mtime_utc {
-            let zoned = mtime_utc.to_zoned(travel_tz.clone());
-            let wc = WallClock::from_datetime(zoned.datetime());
-            return ResolvedTime {
-                wall_clock: Some(wc.shift_hours(manual_shift)),
-                subsec_ms: 0,
-                source: DateSource::Mtime,
-                applied_offset: Some(zoned.offset()),
-                offset_source: OffsetSource::TravelTimeZone,
-                manual_shift_hours: manual_shift,
-            };
-        }
-        return ResolvedTime {
-            wall_clock: None,
-            subsec_ms: 0,
-            source: DateSource::None,
-            applied_offset: None,
-            offset_source: OffsetSource::None,
-            manual_shift_hours: 0,
+            }),
+            DateSourcePreference::FileMtime => item.mtime_utc.map(|mtime_utc| {
+                let zoned = mtime_utc.to_zoned(travel_tz.clone());
+                let wc = WallClock::from_datetime(zoned.datetime());
+                ResolvedTime {
+                    wall_clock: Some(wc.shift_hours(manual_shift)),
+                    subsec_ms: 0,
+                    source: DateSource::Mtime,
+                    applied_offset: Some(zoned.offset()),
+                    offset_source: OffsetSource::TravelTimeZone,
+                    manual_shift_hours: manual_shift,
+                }
+            }),
+            DateSourcePreference::FileCreated => item.created_utc.map(|created_utc| {
+                let zoned = created_utc.to_zoned(travel_tz.clone());
+                let wc = WallClock::from_datetime(zoned.datetime());
+                ResolvedTime {
+                    wall_clock: Some(wc.shift_hours(manual_shift)),
+                    subsec_ms: 0,
+                    source: DateSource::FileCreated,
+                    applied_offset: Some(zoned.offset()),
+                    offset_source: OffsetSource::TravelTimeZone,
+                    manual_shift_hours: manual_shift,
+                }
+            }),
         };
+
+        if let Some(res) = explicit {
+            return res;
+        }
+        if !config.date_source_fallback {
+            return ResolvedTime {
+                wall_clock: None,
+                subsec_ms: 0,
+                source: DateSource::None,
+                applied_offset: None,
+                offset_source: OffsetSource::None,
+                manual_shift_hours: 0,
+            };
+        }
     }
 
     // 1. Photo EXIF (DateTimeOriginal, then DateTimeDigitized) — read as-is, never reconverted.
@@ -807,6 +911,8 @@ mod tests {
             media_kind: MediaKind::Image,
             exif_datetime: parse_exif_datetime("2026:07:14 18:42:05"),
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: parse_offset("+09:00"),
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -814,6 +920,7 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: Some(utc("2026-07-14T09:42:05Z")),
+            created_utc: None,
         };
 
         // MP4 video recorded 7 seconds later; mvhd stores UTC (09:42:12Z)
@@ -821,6 +928,8 @@ mod tests {
             media_kind: MediaKind::Video,
             exif_datetime: None,
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: None,
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -828,6 +937,7 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: Some(utc("2026-07-14T09:42:12Z")),
+            created_utc: None,
         };
 
         // Even if the fallback travel timezone is explicitly Europe/Paris,
@@ -863,6 +973,8 @@ mod tests {
             media_kind: MediaKind::Image,
             exif_datetime: parse_exif_datetime("2026:07:12 10:00:00"),
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: parse_offset("+02:00"),
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -870,12 +982,15 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: None,
+            created_utc: None,
         };
         // Video in Paris 10 minutes later: 08:10:00Z -> must become 10:10:00 (+02:00)
         let paris_video = RawMediaTimestamp {
             media_kind: MediaKind::Video,
             exif_datetime: None,
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: None,
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -883,6 +998,7 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: None,
+            created_utc: None,
         };
 
         // Day 2 in Tokyo (+09:00): photo at 18:00:00+09:00 (09:00:00Z)
@@ -890,6 +1006,8 @@ mod tests {
             media_kind: MediaKind::Image,
             exif_datetime: parse_exif_datetime("2026:07:14 18:00:00"),
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: parse_offset("+09:00"),
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -897,12 +1015,15 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: None,
+            created_utc: None,
         };
         // Video in Tokyo 30 minutes later: 09:30:00Z -> must become 18:30:00 (+09:00)
         let tokyo_video = RawMediaTimestamp {
             media_kind: MediaKind::Video,
             exif_datetime: None,
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: None,
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -910,6 +1031,7 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: None,
+            created_utc: None,
         };
 
         let resolved = resolve_batch_times(
@@ -941,6 +1063,8 @@ mod tests {
             media_kind: MediaKind::Image,
             exif_datetime: parse_exif_datetime("0000:00:00 00:00:00"),
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: None,
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -948,6 +1072,7 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: Some(utc("2026-07-14T10:00:00Z")),
+            created_utc: None,
         };
 
         let cfg = TimeResolutionConfig {
@@ -976,6 +1101,8 @@ mod tests {
             media_kind: MediaKind::Image,
             exif_datetime: parse_exif_datetime("2026:07:14 18:00:00"),
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: parse_offset("+09:00"),
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -983,11 +1110,14 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: None,
+            created_utc: None,
         };
         let dslr_left_on_paris_time = RawMediaTimestamp {
             media_kind: MediaKind::Image,
             exif_datetime: parse_exif_datetime("2026:07:14 11:00:00"),
             exif_is_digitized: false,
+            exif_digitized: None,
+            exif_modified: None,
             exif_offset_hint: None,
             quicktime_wall_clock: None,
             quicktime_offset_hint: None,
@@ -995,6 +1125,7 @@ mod tests {
             filename_wall_clock: None,
             subsec_ms: 0,
             mtime_utc: None,
+            created_utc: None,
         };
 
         let cfg = TimeResolutionConfig {

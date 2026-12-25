@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
+use img_parts::jpeg::Jpeg;
+use img_parts::png::Png;
+use img_parts::webp::WebP;
+use img_parts::{Bytes, ImageEXIF, ImageICC};
+use crate::metadata::extract_raw_exif_tiff_bytes;
 use serde::{Deserialize, Serialize};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -83,6 +88,8 @@ pub struct ImageProcessConfig {
     pub keep_original_if_larger: bool,
     /// Reapply original file modification time after writing.
     pub preserve_mtime: bool,
+    /// Preserve EXIF & ICC metadata tags when converting/resizing (e.g. HEIC -> JPG).
+    pub preserve_metadata: bool,
 }
 
 impl Default for ImageProcessConfig {
@@ -99,6 +106,7 @@ impl Default for ImageProcessConfig {
             flatten_bg_rgb: [255, 255, 255],
             keep_original_if_larger: true,
             preserve_mtime: true,
+            preserve_metadata: true,
         }
     }
 }
@@ -251,18 +259,21 @@ pub fn process_single_image(
         .ok()
         .map(|m| filetime::FileTime::from_last_modification_time(&m));
 
-    let mut reader = ImageReader::open(src)
-        .map_err(|e| format!("open: {e}"))?
-        .with_guessed_format()
-        .map_err(|e| format!("format: {e}"))?;
+    let raw_exif = if cfg.preserve_metadata {
+        extract_raw_exif_tiff_bytes(src).map(|mut buf| {
+            reset_tiff_orientation_to_normal(&mut buf);
+            buf
+        })
+    } else {
+        None
+    };
+    let raw_icc = if cfg.preserve_metadata {
+        extract_icc_profile(src)
+    } else {
+        None
+    };
 
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIM);
-    limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
-    reader.limits(limits);
-
-    let img = reader.decode().map_err(|e| format!("decode: {e}"))?;
+    let img = decode_image_safe(src)?;
 
     let oriented = apply_exif_orientation(img, orientation);
     let (orig_w, orig_h) = (oriented.width(), oriented.height());
@@ -325,6 +336,10 @@ pub fn process_single_image(
         }
     }
     drop(out_file);
+
+    if cfg.preserve_metadata && (raw_exif.is_some() || raw_icc.is_some()) {
+        let _ = inject_metadata_into_file(&tmp_path, target_format, raw_exif.as_deref(), raw_icc.as_deref());
+    }
 
     let new_size = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     let same_dims_and_format =
@@ -630,6 +645,228 @@ pub fn execute_batch(
     report
 }
 
+
+fn decode_image_safe(src: &Path) -> Result<DynamicImage, String> {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(ext.as_str(), "heic" | "heif") {
+        return decode_heic_via_system_codec(src);
+    }
+
+    decode_standard_image(src)
+}
+
+fn decode_standard_image(path: &Path) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::open(path)
+        .map_err(|e| format!("open: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("format: {e}"))?;
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    reader.decode().map_err(|e| format!("decode: {e}"))
+}
+
+/// Decodes HEIC/HEIF pixels using the OS codec (Windows WIC via PresentationCore)
+/// or installed system tools (`heif-convert` / `magick` / `ffmpeg`), into an exclusive temp PNG.
+fn decode_heic_via_system_codec(src: &Path) -> Result<DynamicImage, String> {
+    let tmp_dir = std::env::temp_dir();
+    let (tmp_png, tmp_file) =
+        create_exclusive_temp_file(&tmp_dir, ".prr_heic").map_err(|e| format!("tmp: {e}"))?;
+    drop(tmp_file);
+    let _ = fs::remove_file(&tmp_png);
+    let tmp_png_path = tmp_png.with_extension("png");
+
+    #[cfg(target_os = "windows")]
+    let decoded_ok = {
+        let src_q = src.to_string_lossy().replace('\'', "''");
+        let dst_q = tmp_png_path.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName PresentationCore; \
+             $fs = [System.IO.File]::OpenRead('{src_q}'); \
+             try {{ \
+               $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($fs, [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad); \
+               $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder; \
+               $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($dec.Frames[0])); \
+               $out = [System.IO.File]::Create('{dst_q}'); \
+               try {{ $enc.Save($out) }} finally {{ $out.Dispose() }} \
+             }} finally {{ $fs.Dispose() }}"
+        );
+        let encoded = crate::updater::encode_powershell_utf16le_base64(&ps);
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .status();
+        status.is_ok_and(|s| s.success()) && tmp_png_path.is_file()
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let decoded_ok = {
+        let try_tool = |cmd: &str, args: &[&std::ffi::OsStr]| -> bool {
+            std::process::Command::new(cmd)
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success())
+                && tmp_png_path.is_file()
+        };
+        try_tool("heif-convert", &[src.as_os_str(), tmp_png_path.as_os_str()])
+            || try_tool("magick", &[src.as_os_str(), tmp_png_path.as_os_str()])
+            || try_tool(
+                "ffmpeg",
+                &[
+                    std::ffi::OsStr::new("-y"),
+                    std::ffi::OsStr::new("-i"),
+                    src.as_os_str(),
+                    std::ffi::OsStr::new("-frames:v"),
+                    std::ffi::OsStr::new("1"),
+                    tmp_png_path.as_os_str(),
+                ],
+            )
+    };
+
+    if !decoded_ok {
+        let _ = fs::remove_file(&tmp_png_path);
+        return Err(
+            "Décodage HEIC indisponible (installez « Extensions d'image HEIF » sur Windows ou `libheif-examples` sur Linux).".to_string(),
+        );
+    }
+
+    let img_res = decode_standard_image(&tmp_png_path);
+    let _ = fs::remove_file(&tmp_png_path);
+    img_res
+}
+
+fn extract_icc_profile(src: &Path) -> Option<Vec<u8>> {
+    let bytes = Bytes::from(fs::read(src).ok()?);
+    if let Ok(j) = Jpeg::from_bytes(bytes.clone()) {
+        return j.icc_profile().map(|b| b.to_vec());
+    }
+    if let Ok(p) = Png::from_bytes(bytes.clone()) {
+        return p.icc_profile().map(|b| b.to_vec());
+    }
+    if let Ok(w) = WebP::from_bytes(bytes) {
+        return w.icc_profile().map(|b| b.to_vec());
+    }
+    None
+}
+
+fn inject_metadata_into_file(
+    path: &Path,
+    format: ImageFormat,
+    exif_tiff: Option<&[u8]>,
+    icc: Option<&[u8]>,
+) -> Result<(), String> {
+    let bytes = Bytes::from(fs::read(path).map_err(|e| e.to_string())?);
+    match format {
+        ImageFormat::Jpeg => {
+            let mut jpeg = Jpeg::from_bytes(bytes).map_err(|e| e.to_string())?;
+            if let Some(ex) = exif_tiff {
+                jpeg.set_exif(Some(Bytes::copy_from_slice(ex)));
+            }
+            if let Some(ic) = icc {
+                jpeg.set_icc_profile(Some(Bytes::copy_from_slice(ic)));
+            }
+            let mut out = File::create(path).map_err(|e| e.to_string())?;
+            jpeg.encoder().write_to(&mut out).map_err(|e| e.to_string())?;
+        }
+        ImageFormat::Png => {
+            let mut png = Png::from_bytes(bytes).map_err(|e| e.to_string())?;
+            if let Some(ex) = exif_tiff {
+                png.set_exif(Some(Bytes::copy_from_slice(ex)));
+            }
+            if let Some(ic) = icc {
+                png.set_icc_profile(Some(Bytes::copy_from_slice(ic)));
+            }
+            let mut out = File::create(path).map_err(|e| e.to_string())?;
+            png.encoder().write_to(&mut out).map_err(|e| e.to_string())?;
+        }
+        ImageFormat::WebP => {
+            let mut webp = WebP::from_bytes(bytes).map_err(|e| e.to_string())?;
+            if let Some(ex) = exif_tiff {
+                webp.set_exif(Some(Bytes::copy_from_slice(ex)));
+            }
+            if let Some(ic) = icc {
+                webp.set_icc_profile(Some(Bytes::copy_from_slice(ic)));
+            }
+            let mut out = File::create(path).map_err(|e| e.to_string())?;
+            webp.encoder().write_to(&mut out).map_err(|e| e.to_string())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Resets IFD0 `Orientation` (tag `0x0112`) to `1` (Normal) in-place inside a raw TIFF/EXIF buffer
+/// without altering any other EXIF tag, GPS coordinate, or MakerNote.
+pub fn reset_tiff_orientation_to_normal(tiff: &mut [u8]) {
+    if tiff.len() < 8 {
+        return;
+    }
+    let little_endian = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return,
+    };
+    let read_u16 = |b: &[u8]| -> u16 {
+        if little_endian {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let read_u32 = |b: &[u8]| -> u32 {
+        if little_endian {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+
+    if read_u16(&tiff[2..4]) != 42 {
+        return;
+    }
+    let ifd0_offset = read_u32(&tiff[4..8]) as usize;
+    if ifd0_offset.checked_add(2).is_none_or(|e| e > tiff.len()) {
+        return;
+    }
+    let count = read_u16(&tiff[ifd0_offset..ifd0_offset + 2]) as usize;
+    for i in 0..count {
+        let entry_off = match ifd0_offset
+            .checked_add(2)
+            .and_then(|p| p.checked_add(i * 12))
+        {
+            Some(o) if o.checked_add(12).is_some_and(|e| e <= tiff.len()) => o,
+            _ => break,
+        };
+        let tag = read_u16(&tiff[entry_off..entry_off + 2]);
+        let typ = read_u16(&tiff[entry_off + 2..entry_off + 4]);
+        // Tag 0x0112 = Orientation, Type 3 = SHORT (u16)
+        if tag == 0x0112 && typ == 3 {
+            let one = if little_endian {
+                1u16.to_le_bytes()
+            } else {
+                1u16.to_be_bytes()
+            };
+            tiff[entry_off + 8] = one[0];
+            tiff[entry_off + 9] = one[1];
+            break;
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

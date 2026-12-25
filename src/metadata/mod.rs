@@ -33,7 +33,12 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
     let fs_meta = fs::metadata(path).ok();
     let file_size = fs_meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let mtime_utc = fs_meta
+        .as_ref()
         .and_then(|m| m.modified().ok())
+        .and_then(|st| Timestamp::try_from(st).ok());
+    let created_utc = fs_meta
+        .as_ref()
+        .and_then(|m| m.created().ok())
         .and_then(|st| Timestamp::try_from(st).ok());
 
     let filename_wall_clock = path
@@ -45,6 +50,8 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
         media_kind,
         exif_datetime: None,
         exif_is_digitized: false,
+        exif_digitized: None,
+        exif_modified: None,
         exif_offset_hint: None,
         quicktime_wall_clock: None,
         quicktime_offset_hint: None,
@@ -52,6 +59,7 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
         filename_wall_clock,
         subsec_ms: 0,
         mtime_utc,
+        created_utc,
     };
     let mut orientation: u16 = 1;
 
@@ -60,16 +68,25 @@ pub fn read_metadata(path: &Path, media_kind: MediaKind) -> ExtractedMetadata {
             if let Ok(file) = File::open(path) {
                 let mut buf = BufReader::new(file);
                 if let Ok(exif_data) = Reader::new().read_from_container(&mut buf) {
-                    if let Some(dt_orig) = exif_string(&exif_data, Tag::DateTimeOriginal)
-                        .and_then(|s| parse_exif_datetime(&s))
-                    {
-                        raw.exif_datetime = Some(dt_orig);
+                    let dt_orig = exif_string(&exif_data, Tag::DateTimeOriginal)
+                        .and_then(|s| parse_exif_datetime(&s));
+                    let dt_dig = exif_string(&exif_data, Tag::DateTimeDigitized)
+                        .and_then(|s| parse_exif_datetime(&s));
+                    let dt_mod = exif_string(&exif_data, Tag::DateTime)
+                        .and_then(|s| parse_exif_datetime(&s));
+
+                    raw.exif_digitized = dt_dig;
+                    raw.exif_modified = dt_mod;
+
+                    if let Some(orig) = dt_orig {
+                        raw.exif_datetime = Some(orig);
                         raw.exif_is_digitized = false;
-                    } else if let Some(dt_dig) = exif_string(&exif_data, Tag::DateTimeDigitized)
-                        .and_then(|s| parse_exif_datetime(&s))
-                    {
-                        raw.exif_datetime = Some(dt_dig);
+                    } else if let Some(dig) = dt_dig {
+                        raw.exif_datetime = Some(dig);
                         raw.exif_is_digitized = true;
+                    } else if let Some(mod_dt) = dt_mod {
+                        raw.exif_datetime = Some(mod_dt);
+                        raw.exif_is_digitized = false;
                     }
 
                     raw.exif_offset_hint = exif_string(&exif_data, Tag::OffsetTimeOriginal)
@@ -375,5 +392,20 @@ fn parse_meta_box<R: Read + Seek>(
             }
         }
         ipos = next_ipos;
+    }
+}
+
+/// Extracts the raw TIFF/EXIF byte buffer from JPEG, TIFF, PNG, WebP, or HEIC/HEIF containers.
+/// Used to preserve all EXIF metadata tags (GPS, camera, lens, dates, offsets, MakerNotes) when
+/// converting HEIC -> JPG or resizing/re-encoding images.
+pub fn extract_raw_exif_tiff_bytes(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mut buf = BufReader::new(file);
+    let exif_data = Reader::new().read_from_container(&mut buf).ok()?;
+    let raw = exif_data.buf();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_vec())
     }
 }
