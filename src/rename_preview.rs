@@ -19,8 +19,10 @@ pub enum RenamePreset {
     /// Default: `IMG_YYYYMMDD_HHMMSS` (e.g. `IMG_20260714_184205.jpg`).
     #[default]
     CameraImg,
-    /// Google Pixel style: `PXL_YYYYMMDD_HHMMSSmmm` (e.g. `PXL_20260714_184205412.jpg`).
+    /// Google Pixel style in UTC: `PXL_YYYYMMDD_HHMMSSmmm` (e.g. `PXL_20260714_094205412.jpg`).
     PixelPxl,
+    /// Google Pixel style in UTC without `PXL_` prefix: `YYYYMMDD_HHMMSSmmm` (e.g. `20260714_094205412.jpg`).
+    PixelCompact,
     /// Compact without prefix: `YYYYMMDD_HHMMSS` (e.g. `20260714_184205.jpg`).
     Compact,
     /// Readable without forced counter: `YYYY_MM_DD_HH_MM_SS` (e.g. `2026_07_14_18_42_05.jpg`).
@@ -131,10 +133,20 @@ pub fn build_rename_preview(
         let ext = normalize_extension(&input.output_extension);
         let base_name = match preset {
             RenamePreset::CameraImg => format_with_ext(&format!("IMG_{}", wc.format_compact()), &ext),
-            RenamePreset::PixelPxl => format_with_ext(
-                &format!("PXL_{}{:03}", wc.format_compact(), rt.subsec_ms.min(999)),
-                &ext,
-            ),
+            RenamePreset::PixelPxl => {
+                let utc_wc = rt.utc_wall_clock().unwrap_or(wc);
+                format_with_ext(
+                    &format!("PXL_{}{:03}", utc_wc.format_compact(), rt.subsec_ms.min(999)),
+                    &ext,
+                )
+            }
+            RenamePreset::PixelCompact => {
+                let utc_wc = rt.utc_wall_clock().unwrap_or(wc);
+                format_with_ext(
+                    &format!("{}{:03}", utc_wc.format_compact(), rt.subsec_ms.min(999)),
+                    &ext,
+                )
+            }
             RenamePreset::Compact => format_with_ext(&wc.format_compact(), &ext),
             RenamePreset::Readable => format_with_ext(&wc.format_readable(), &ext),
         };
@@ -351,7 +363,8 @@ fn split_stem_ext(filename: &str) -> (&str, &str) {
 pub fn format_stem_for_preset(wc: WallClock, preset: RenamePreset) -> String {
     match preset {
         RenamePreset::CameraImg => format!("IMG_{}", wc.format_compact()),
-        RenamePreset::PixelPxl => format!("PXL_{}", wc.format_compact()),
+        RenamePreset::PixelPxl => format!("PXL_{}000", wc.format_compact()),
+        RenamePreset::PixelCompact => format!("{}000", wc.format_compact()),
         RenamePreset::Compact => wc.format_compact(),
         RenamePreset::Readable => wc.format_readable(),
     }
@@ -429,10 +442,16 @@ mod tests {
         assert_eq!(rows_compact[0].resolved_target_name, "20260714_184205.jpg");
         assert_eq!(rows_compact[1].resolved_target_name, "20260714_184212.mp4");
 
-        // Toggle to Pixel (PXL_YYYYMMDD_HHMMSSmmm) without re-reading any files
+        // Toggle to Pixel (PXL_YYYYMMDD_HHMMSSmmm in UTC) without re-reading any files:
+        // Tokyo 18:42:05.412+09:00 -> 09:42:05.412 UTC; MP4 mvhd 09:42:12Z -> 09:42:12.000 UTC
         let rows_pxl = build_rename_preview(&inputs, RenamePreset::PixelPxl, &cfg);
-        assert_eq!(rows_pxl[0].resolved_target_name, "PXL_20260714_184205412.jpg");
-        assert_eq!(rows_pxl[1].resolved_target_name, "PXL_20260714_184212000.mp4");
+        assert_eq!(rows_pxl[0].resolved_target_name, "PXL_20260714_094205412.jpg");
+        assert_eq!(rows_pxl[1].resolved_target_name, "PXL_20260714_094212000.mp4");
+
+        // Toggle to Pixel without PXL_ prefix (YYYYMMDD_HHMMSSmmm in UTC)
+        let rows_pxl_compact = build_rename_preview(&inputs, RenamePreset::PixelCompact, &cfg);
+        assert_eq!(rows_pxl_compact[0].resolved_target_name, "20260714_094205412.jpg");
+        assert_eq!(rows_pxl_compact[1].resolved_target_name, "20260714_094212000.mp4");
     }
 
     #[test]

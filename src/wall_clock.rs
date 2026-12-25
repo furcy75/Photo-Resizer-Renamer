@@ -307,6 +307,20 @@ pub struct ResolvedTime {
     pub manual_shift_hours: i32,
 }
 
+impl ResolvedTime {
+    /// Returns the UTC civil date/time for Pixel UTC nomenclature (`PXL_YYYYMMDD_HHMMSSmmm`).
+    /// Converts `wall_clock` back to UTC using `applied_offset` when known (never queries PC timezone).
+    pub fn utc_wall_clock(&self) -> Option<WallClock> {
+        let wc = self.wall_clock?;
+        if let Some(offset) = self.applied_offset {
+            if let Ok(ts) = offset.to_timestamp(wc.datetime()) {
+                return Some(WallClock::from_datetime(Offset::UTC.to_datetime(ts)));
+            }
+        }
+        Some(wc)
+    }
+}
+
 /// Formats an `Offset` as `+09:00`, `-05:00`, `+05:30`, or `+00:00`.
 pub fn format_offset(offset: Offset) -> String {
     let total_secs = offset.seconds();

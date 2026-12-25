@@ -17,7 +17,9 @@ op-inactive = SPENTO
 
 section-presets = Rinomina
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
-preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm)
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm · UTC)
+preset-pixel-compact = Pixel senza PXL_ (YYYYMMDD_HHMMSSmmm · UTC)
+pixel-utc-note = La nomenclatura Pixel utilizza l'ora UTC.
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 

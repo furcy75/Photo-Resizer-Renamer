@@ -17,7 +17,9 @@ op-inactive = DÉSACTIVÉ
 
 section-presets = Renommage
 preset-camera-img = IMG_YYYYMMDD_HHMMSS
-preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm)
+preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm · UTC)
+preset-pixel-compact = Pixel sans PXL_ (YYYYMMDD_HHMMSSmmm · UTC)
+pixel-utc-note = Nomenclature Pixel : horodatage en heure UTC.
 preset-compact = YYYYMMDD_HHMMSS
 preset-readable = YYYY_MM_DD_HH_MM_SS
 

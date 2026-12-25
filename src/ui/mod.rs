@@ -659,7 +659,8 @@ impl PhotoResizerApp {
         }
         match self.rename_preset {
             RenamePreset::CameraImg => "IMG_YYYYMMDD_HHMMSS".to_string(),
-            RenamePreset::PixelPxl => "PXL_YYYYMMDD_HHMMSSmmm".to_string(),
+            RenamePreset::PixelPxl => "PXL_YYYYMMDD_HHMMSSmmm (UTC)".to_string(),
+            RenamePreset::PixelCompact => "YYYYMMDD_HHMMSSmmm (UTC)".to_string(),
             RenamePreset::Compact => "YYYYMMDD_HHMMSS".to_string(),
             RenamePreset::Readable => "YYYY_MM_DD_HH_MM_SS".to_string(),
         }
@@ -1188,6 +1189,13 @@ impl PhotoResizerApp {
                 changed |= ui
                     .radio_value(
                         &mut self.rename_preset,
+                        RenamePreset::PixelCompact,
+                        self.translator.t("preset-pixel-compact"),
+                    )
+                    .changed();
+                changed |= ui
+                    .radio_value(
+                        &mut self.rename_preset,
                         RenamePreset::Compact,
                         self.translator.t("preset-compact"),
                     )
@@ -1199,6 +1207,19 @@ impl PhotoResizerApp {
                         self.translator.t("preset-readable"),
                     )
                     .changed();
+
+                if matches!(
+                    self.rename_preset,
+                    RenamePreset::PixelPxl | RenamePreset::PixelCompact
+                ) {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(self.translator.t("pixel-utc-note"))
+                            .small()
+                            .color(Color32::from_rgb(56, 189, 248))
+                            .strong(),
+                    );
+                }
 
                 ui.add_space(6.0);
                 ui.label(self.translator.t("label-date-source"));
