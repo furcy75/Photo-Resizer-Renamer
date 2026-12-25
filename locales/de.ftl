@@ -16,13 +16,13 @@ op-active = AN
 op-inactive = AUS
 
 section-presets = Umbenennung
-preset-camera-img = IMG_YYYYMMDD_HHMMSS
-preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm · UTC)
-preset-pixel-compact = Pixel ohne PXL_ (YYYYMMDD_HHMMSSmmm · UTC)
-pixel-utc-note = Pixel-Benennung verwendet UTC-Zeitstempel.
-preset-compact = YYYYMMDD_HHMMSS
+preset-camera-img = IMG_YYYYMMDD_HHMMSS (Ortszeit)
+preset-pixel-pxl = PXL_YYYYMMDD_HHMMSSmmm (UTC)
+preset-pixel-compact = YYYYMMDD_HHMMSSmmm (UTC)
+pixel-utc-note = Dieses Format verwendet UTC-Zeit.
+preset-compact = YYYYMMDD_HHMMSS (Ortszeit)
 preset-compact-ms = YYYYMMDD_HHMMSSmmm (Ortszeit)
-preset-readable = YYYY_MM_DD_HH_MM_SS
+preset-readable = YYYY_MM_DD_HH_MM_SS (Ortszeit)
 
 label-date-source = Datumsquelle
 date-source-auto = Automatisch (EXIF / Video)

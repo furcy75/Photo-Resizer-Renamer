@@ -16,13 +16,13 @@ op-active = ACTIVÉ
 op-inactive = DÉSACTIVÉ
 
 section-presets = Renommage
-preset-camera-img = IMG_YYYYMMDD_HHMMSS
-preset-pixel-pxl = Pixel (PXL_YYYYMMDD_HHMMSSmmm · UTC)
-preset-pixel-compact = Pixel sans PXL_ (YYYYMMDD_HHMMSSmmm · UTC)
-pixel-utc-note = Nomenclature Pixel : horodatage en heure UTC.
-preset-compact = YYYYMMDD_HHMMSS
+preset-camera-img = IMG_YYYYMMDD_HHMMSS (heure locale)
+preset-pixel-pxl = PXL_YYYYMMDD_HHMMSSmmm (UTC)
+preset-pixel-compact = YYYYMMDD_HHMMSSmmm (UTC)
+pixel-utc-note = Ce format utilise l'heure UTC.
+preset-compact = YYYYMMDD_HHMMSS (heure locale)
 preset-compact-ms = YYYYMMDD_HHMMSSmmm (heure locale)
-preset-readable = YYYY_MM_DD_HH_MM_SS
+preset-readable = YYYY_MM_DD_HH_MM_SS (heure locale)
 
 label-date-source = Source de date
 date-source-auto = Automatique (EXIF / vidéo)

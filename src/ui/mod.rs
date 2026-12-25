@@ -658,12 +658,12 @@ impl PhotoResizerApp {
             return self.translator.t("op-inactive");
         }
         match self.rename_preset {
-            RenamePreset::CameraImg => "IMG_YYYYMMDD_HHMMSS".to_string(),
-            RenamePreset::PixelPxl => "PXL_YYYYMMDD_HHMMSSmmm (UTC)".to_string(),
-            RenamePreset::PixelCompact => "YYYYMMDD_HHMMSSmmm (UTC)".to_string(),
-            RenamePreset::Compact => "YYYYMMDD_HHMMSS".to_string(),
-            RenamePreset::CompactMs => "YYYYMMDD_HHMMSSmmm".to_string(),
-            RenamePreset::Readable => "YYYY_MM_DD_HH_MM_SS".to_string(),
+            RenamePreset::CameraImg => self.translator.t("preset-camera-img"),
+            RenamePreset::PixelPxl => self.translator.t("preset-pixel-pxl"),
+            RenamePreset::PixelCompact => self.translator.t("preset-pixel-compact"),
+            RenamePreset::Compact => self.translator.t("preset-compact"),
+            RenamePreset::CompactMs => self.translator.t("preset-compact-ms"),
+            RenamePreset::Readable => self.translator.t("preset-readable"),
         }
     }
 
@@ -1874,20 +1874,23 @@ impl PhotoResizerApp {
                                     .strikethrough(),
                             )
                             .on_hover_text(&final_path_str);
-                        } else if row.status == PreviewStatus::CollisionResolved {
-                            ui.label(
-                                RichText::new(&final_path_str)
-                                    .monospace()
-                                    .color(Color32::from_rgb(239, 68, 68))
-                                    .strong(),
-                            )
-                            .on_hover_text(format!(
-                                "{} → {}\n{}",
-                                row.base_target_name, row.resolved_target_name, final_path_str
-                            ));
                         } else {
-                            ui.label(RichText::new(&final_path_str).monospace().strong())
-                                .on_hover_text(&final_path_str);
+                            let is_collision = row.status == PreviewStatus::CollisionResolved;
+                            let job = build_diff_path_job(
+                                &row.source_path,
+                                &row.resolved_target_path,
+                                is_collision,
+                                dark_mode,
+                            );
+                            let hover = if is_collision {
+                                format!(
+                                    "{} → {}\n{}",
+                                    row.base_target_name, row.resolved_target_name, final_path_str
+                                )
+                            } else {
+                                final_path_str.clone()
+                            };
+                            ui.label(job).on_hover_text(hover);
                         }
                     });
 
@@ -2163,5 +2166,142 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} Ko", b / KB)
     } else {
         format!("{bytes} o")
+    }
+}
+
+/// Splits `target` into `(common_prefix, changed_middle, common_suffix)` relative to `orig`
+/// using UTF-8 character boundaries (safe for accented and CJK filenames).
+fn diff_segments<'a>(orig: &str, target: &'a str) -> (&'a str, &'a str, &'a str) {
+    let orig_chars: Vec<char> = orig.chars().collect();
+    let target_chars: Vec<(usize, char)> = target.char_indices().collect();
+
+    let mut prefix_len = 0;
+    while prefix_len < orig_chars.len()
+        && prefix_len < target_chars.len()
+        && orig_chars[prefix_len] == target_chars[prefix_len].1
+    {
+        prefix_len += 1;
+    }
+
+    let mut suffix_len = 0;
+    while suffix_len < (orig_chars.len() - prefix_len)
+        && suffix_len < (target_chars.len() - prefix_len)
+        && orig_chars[orig_chars.len() - 1 - suffix_len]
+            == target_chars[target_chars.len() - 1 - suffix_len].1
+    {
+        suffix_len += 1;
+    }
+
+    let prefix_byte = if prefix_len == target_chars.len() {
+        target.len()
+    } else {
+        target_chars[prefix_len].0
+    };
+    let suffix_byte = if suffix_len == 0 {
+        target.len()
+    } else {
+        target_chars[target_chars.len() - suffix_len].0
+    };
+
+    (
+        &target[..prefix_byte],
+        &target[prefix_byte..suffix_byte],
+        &target[suffix_byte..],
+    )
+}
+
+/// Builds a color-highlighted `LayoutJob` for the final target path, clearly coloring
+/// what differs from `source_path` (changed directory in cyan, changed filename part in
+/// emerald green or red on collision, unchanged parts in muted gray).
+fn build_diff_path_job(
+    source_path: &Path,
+    target_path: &Path,
+    is_collision: bool,
+    dark: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font_id = egui::FontId::monospace(12.5);
+
+    let muted_color = if dark {
+        Color32::from_rgb(148, 163, 184)
+    } else {
+        Color32::from_rgb(100, 116, 139)
+    };
+    let dir_changed_color = if dark {
+        Color32::from_rgb(56, 189, 248)
+    } else {
+        Color32::from_rgb(2, 132, 199)
+    };
+    let name_changed_color = if is_collision {
+        Color32::from_rgb(239, 68, 68)
+    } else if dark {
+        Color32::from_rgb(52, 211, 153)
+    } else {
+        Color32::from_rgb(5, 150, 105)
+    };
+
+    let fmt_muted = egui::TextFormat::simple(font_id.clone(), muted_color);
+    let fmt_dir_diff = egui::TextFormat::simple(font_id.clone(), dir_changed_color);
+    let fmt_name_diff = egui::TextFormat::simple(font_id, name_changed_color);
+
+    let src_parent = source_path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let dst_parent = target_path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let sep = std::path::MAIN_SEPARATOR;
+
+    if !dst_parent.is_empty() {
+        let dir_with_sep = if dst_parent.ends_with(sep) {
+            dst_parent.clone()
+        } else {
+            format!("{dst_parent}{sep}")
+        };
+        if src_parent == dst_parent {
+            job.append(&dir_with_sep, 0.0, fmt_muted.clone());
+        } else {
+            let (pre, mid, suf) = diff_segments(&src_parent, &dir_with_sep);
+            if !pre.is_empty() {
+                job.append(pre, 0.0, fmt_muted.clone());
+            }
+            if !mid.is_empty() {
+                job.append(mid, 0.0, fmt_dir_diff);
+            }
+            if !suf.is_empty() {
+                job.append(suf, 0.0, fmt_muted.clone());
+            }
+        }
+    }
+
+    let src_name = source_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dst_name = target_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let (pre, mid, suf) = diff_segments(&src_name, &dst_name);
+    if !pre.is_empty() {
+        job.append(pre, 0.0, fmt_muted.clone());
+    }
+    if !mid.is_empty() {
+        job.append(mid, 0.0, fmt_name_diff);
+    }
+    if !suf.is_empty() {
+        job.append(suf, 0.0, fmt_muted);
+    }
+
+    job
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::diff_segments;
+
+    #[test]
+    fn diff_segments_highlights_only_changed_parts_utf8_safely() {
+        assert_eq!(diff_segments("IMG_1.jpg", "IMG_1_1.jpg"), ("IMG_1", "_1", ".jpg"));
+        assert_eq!(diff_segments("photo.jpg", "photo.webp"), ("photo.", "webp", ""));
+        assert_eq!(diff_segments("Été.jpg", "Été_1.jpg"), ("Été", "_1", ".jpg"));
+        assert_eq!(diff_segments("same.jpg", "same.jpg"), ("same.jpg", "", ""));
     }
 }
