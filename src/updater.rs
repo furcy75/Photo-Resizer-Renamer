@@ -1,4 +1,4 @@
-//! Hardened GitHub Releases updater with mandatory SHA-256 verification against `SHA256SUMS.txt`.
+//! Hardened GitHub Releases automatic self-updater with mandatory SHA-256 verification.
 //!
 //! Security guarantees:
 //! - Checks GitHub Releases read-only on startup or button click (5s connect / 10s read timeout, 256 KiB cap).
@@ -10,6 +10,7 @@
 //! - Exclusive temporary file creation (`O_CREAT | O_EXCL`) inside a private `0700` user-owned directory.
 //! - Rejects symlink `$APPIMAGE` targets before replacement.
 //! - Mandatory constant-time SHA-256 verification before launching/swapping any binary (deletes file on mismatch).
+//! - Zero-click automatic update & restart on Windows Installer, Windows Portable, and Linux AppImage.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -152,7 +153,9 @@ struct GithubAsset {
 /// Validates that a release page URL strictly points to this repo's HTTPS GitHub Releases page.
 pub fn sanitize_release_url(candidate: &str) -> String {
     let trimmed = candidate.trim();
-    if trimmed.to_ascii_lowercase().starts_with(ALLOWED_RELEASE_URL_PREFIX_LOWER)
+    if trimmed
+        .to_ascii_lowercase()
+        .starts_with(ALLOWED_RELEASE_URL_PREFIX_LOWER)
         && !trimmed.contains("..")
         && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
@@ -270,7 +273,7 @@ pub fn check_latest_release(dist: DistributionKind) -> Result<UpdateCheckOutcome
 }
 
 /// Downloads the release asset, verifies its SHA-256 against `SHA256SUMS.txt`,
-/// and applies it safely according to `DistributionKind`.
+/// and applies + relaunches it automatically according to `DistributionKind`.
 pub fn download_and_apply_update(
     release: &ReleaseInfo,
     dist: DistributionKind,
@@ -382,7 +385,7 @@ pub fn download_and_apply_update(
         });
     }
 
-    // 4. Apply verified update cleanly per distribution kind
+    // 4. Apply verified update automatically and relaunch
     let should_exit_app = apply_verified_update(&staged_path, dist)?;
     Ok(UpdateApplyResult {
         staged_path,
@@ -422,12 +425,131 @@ fn create_exclusive_stage_file(dir: &Path, asset_name: &str) -> io::Result<(Path
     ))
 }
 
+/// Extracts strictly `photo-resizer-renamer.exe` from a SHA-256 verified portable ZIP
+/// into an exclusive file next to the current executable (zero zip-slip risk).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn extract_windows_exe_from_verified_zip(
+    zip_path: &Path,
+    dest_dir: &Path,
+) -> Result<PathBuf, UpdateError> {
+    let zip_file = File::open(zip_path)?;
+    let mut archive =
+        zip::ZipArchive::new(zip_file).map_err(|e| UpdateError::Parse(e.to_string()))?;
+
+    let mut entry = archive
+        .by_name("photo-resizer-renamer.exe")
+        .map_err(|_| UpdateError::MissingAsset)?;
+
+    let (new_exe_path, mut out_file) =
+        create_exclusive_stage_file(dest_dir, "photo-resizer-renamer.exe.new")?;
+
+    let mut limited = (&mut entry).take(MAX_ASSET_BYTES + 1);
+    let copied = io::copy(&mut limited, &mut out_file)?;
+    out_file.flush()?;
+    drop(out_file);
+
+    if copied > MAX_ASSET_BYTES {
+        let _ = fs::remove_file(&new_exe_path);
+        return Err(UpdateError::AssetTooLarge);
+    }
+
+    Ok(new_exe_path)
+}
+
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (immune to quoting/shell injection).
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let utf16_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    base64_encode(&utf16_bytes)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn ps_single_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+}
+
 fn apply_verified_update(staged_path: &Path, dist: DistributionKind) -> Result<bool, UpdateError> {
     match dist {
         DistributionKind::WindowsInstaller => {
             #[cfg(target_os = "windows")]
             {
-                std::process::Command::new(staged_path).spawn()?;
+                // Run Inno Setup silently, close app cleanly, and automatically relaunch new version.
+                std::process::Command::new(staged_path)
+                    .args([
+                        "/VERYSILENT",
+                        "/SP-",
+                        "/SUPPRESSMSGBOXES",
+                        "/NORESTART",
+                        "/CLOSEAPPLICATIONS",
+                        "/RESTARTAPPLICATIONS",
+                    ])
+                    .spawn()?;
+                return Ok(true);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = staged_path;
+                Ok(false)
+            }
+        }
+        DistributionKind::WindowsPortable => {
+            #[cfg(target_os = "windows")]
+            {
+                let current_exe = std::env::current_exe()?;
+                let exe_dir = current_exe
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing executable parent directory"))?;
+                let new_exe = extract_windows_exe_from_verified_zip(staged_path, exe_dir)?;
+                let _ = fs::remove_file(staged_path);
+
+                let pid = std::process::id();
+                let script = format!(
+                    "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                     Start-Sleep -Milliseconds 300; \
+                     Move-Item -LiteralPath {new_q} -Destination {cur_q} -Force; \
+                     Start-Process -FilePath {cur_q}",
+                    new_q = ps_single_quote(&new_exe),
+                    cur_q = ps_single_quote(&current_exe),
+                );
+                let encoded = encode_powershell_utf16le_base64(&script);
+                std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-EncodedCommand",
+                        &encoded,
+                    ])
+                    .spawn()?;
                 return Ok(true);
             }
             #[cfg(not(target_os = "windows"))]
@@ -444,13 +566,16 @@ fn apply_verified_update(staged_path: &Path, dist: DistributionKind) -> Result<b
                 perms.set_mode(0o755);
                 fs::set_permissions(staged_path, perms)?;
                 if let Some(target) = valid_appimage_path() {
-                    fs::rename(staged_path, target)?;
+                    fs::rename(staged_path, &target)?;
+                    // Automatically relaunch the updated AppImage and exit current process
+                    let _ = std::process::Command::new(&target).spawn();
+                    return Ok(true);
                 }
             }
             let _ = staged_path;
             Ok(false)
         }
-        DistributionKind::WindowsPortable | DistributionKind::LinuxTarGz => {
+        DistributionKind::LinuxTarGz => {
             if let Some(parent) = staged_path.parent() {
                 let _ = open::that(parent);
             }
@@ -522,24 +647,24 @@ mod tests {
     fn release_url_and_asset_validators_block_attacks() {
         assert_eq!(
             sanitize_release_url(
-                "https://github.com/furcy75/Photo-Resizer-Renamer/releases/tag/v0.4.2"
+                "https://github.com/furcy75/Photo-Resizer-Renamer/releases/tag/v0.4.3"
             ),
-            "https://github.com/furcy75/Photo-Resizer-Renamer/releases/tag/v0.4.2"
+            "https://github.com/furcy75/Photo-Resizer-Renamer/releases/tag/v0.4.3"
         );
         assert_eq!(
             sanitize_release_url(
-                "https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.2"
+                "https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.3"
             ),
-            "https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.2"
+            "https://github.com/furcy75/photo-resizer-renamer/releases/tag/v0.4.3"
         );
         assert_eq!(
             sanitize_release_url("file:///C:/Windows/System32/calc.exe"),
             RELEASES_PAGE_URL
         );
         assert!(is_trusted_download_url(
-            "https://github.com/furcy75/Photo-Resizer-Renamer/releases/download/v0.4.2/SHA256SUMS.txt"
+            "https://github.com/furcy75/Photo-Resizer-Renamer/releases/download/v0.4.3/SHA256SUMS.txt"
         ));
-        assert!(!is_trusted_download_url("http://github.com/furcy75/Photo-Resizer-Renamer/releases/download/v0.4.2/SHA256SUMS.txt"));
+        assert!(!is_trusted_download_url("http://github.com/furcy75/Photo-Resizer-Renamer/releases/download/v0.4.3/SHA256SUMS.txt"));
         assert!(!is_trusted_download_url("https://evil.example/payload.exe"));
         assert!(is_safe_asset_filename("photo-resizer-renamer-setup-x64.exe"));
         assert!(!is_safe_asset_filename("../../evil.exe"));
@@ -551,6 +676,12 @@ mod tests {
         assert!(constant_time_hex_eq("abcdef01", "ABCDEF01"));
         assert!(!constant_time_hex_eq("abcdef01", "abcdef02"));
         assert!(!constant_time_hex_eq("abcdef01", "abcdef"));
+    }
+
+    #[test]
+    fn powershell_utf16le_base64_encoding_matches_expected() {
+        // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
     }
 
     #[test]
