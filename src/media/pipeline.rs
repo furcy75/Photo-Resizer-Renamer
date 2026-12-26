@@ -300,9 +300,13 @@ pub fn process_single_image(
         None
     };
 
-    let img = decode_image_safe(src)?;
+    let (img, already_oriented) = decode_image_safe(src)?;
 
-    let oriented = apply_exif_orientation(img, orientation);
+    let oriented = if already_oriented {
+        img
+    } else {
+        apply_exif_orientation(img, orientation)
+    };
     let (orig_w, orig_h) = (oriented.width(), oriented.height());
     let (new_w, new_h) = compute_target_dimensions(orig_w, orig_h, cfg);
 
@@ -675,7 +679,7 @@ pub fn execute_batch(
 }
 
 
-fn decode_image_safe(src: &Path) -> Result<DynamicImage, String> {
+fn decode_image_safe(src: &Path) -> Result<(DynamicImage, bool), String> {
     let ext = src
         .extension()
         .and_then(|e| e.to_str())
@@ -683,10 +687,121 @@ fn decode_image_safe(src: &Path) -> Result<DynamicImage, String> {
         .to_ascii_lowercase();
 
     if matches!(ext.as_str(), "heic" | "heif") {
-        return decode_heic_via_system_codec(src);
+        let img = decode_heic_via_system_codec(src)?;
+        // Windows WIC (HEIF Image Extension) and Linux decoders (heif-convert, magick, ffmpeg)
+        // automatically apply HEIF container irot/imir transforms during decode.
+        // Skip EXIF orientation when the container already defines a rotation/mirror transform
+        // so portrait/rotated HEIC photos are never rotated a second time.
+        let already_oriented = heif_has_container_transform(src);
+        return Ok((img, already_oriented));
     }
 
-    decode_standard_image(src)
+    Ok((decode_standard_image(src)?, false))
+}
+
+/// Returns true if a HEIC/HEIF file contains a non-zero irot or an imir box inside
+/// meta -> iprp -> ipco, meaning the OS HEIF decoder has already rotated/mirrored the pixels.
+pub fn heif_has_container_transform(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_META_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_BOXES: usize = 512;
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+
+    let mut pos: u64 = 0;
+    let mut hdr = [0u8; 8];
+    for _ in 0..MAX_BOXES {
+        if pos.checked_add(8).is_none_or(|e| e > file_len) {
+            break;
+        }
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if size32 == 1 {
+            let mut ext = [0u8; 8];
+            if file.read_exact(&mut ext).is_err() {
+                break;
+            }
+            (u64::from_be_bytes(ext), 16u64)
+        } else if size32 == 0 {
+            (file_len.saturating_sub(pos), 8u64)
+        } else {
+            (size32, 8u64)
+        };
+        if box_size < header_len || pos.checked_add(box_size).is_none_or(|e| e > file_len) {
+            break;
+        }
+        if &kind == b"meta" {
+            let payload_len = (box_size - header_len) as usize;
+            if payload_len >= 4 && payload_len <= MAX_META_BYTES {
+                let mut buf = vec![0u8; payload_len];
+                if file.read_exact(&mut buf).is_ok() {
+                    return meta_payload_has_irot_or_imir(&buf);
+                }
+            }
+            return false;
+        }
+        pos += box_size;
+    }
+    false
+}
+
+fn meta_payload_has_irot_or_imir(meta_payload: &[u8]) -> bool {
+    // meta is a FullBox: 4 bytes version+flags followed by child boxes.
+    if meta_payload.len() < 4 {
+        return false;
+    }
+    let mut pos: usize = 4;
+    while let Some((kind, body, next_pos)) = next_isobmff_box(meta_payload, pos) {
+        if &kind == b"iprp" {
+            let mut ipos: usize = 0;
+            while let Some((ikind, ibody, inext)) = next_isobmff_box(body, ipos) {
+                if &ikind == b"ipco" {
+                    let mut ppos: usize = 0;
+                    while let Some((pkind, pbody, pnext)) = next_isobmff_box(ibody, ppos) {
+                        if &pkind == b"irot" && !pbody.is_empty() && (pbody[0] & 0x03) != 0 {
+                            return true;
+                        }
+                        if &pkind == b"imir" && !pbody.is_empty() {
+                            return true;
+                        }
+                        ppos = pnext;
+                    }
+                }
+                ipos = inext;
+            }
+        }
+        pos = next_pos;
+    }
+    false
+}
+
+fn next_isobmff_box(buf: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
+    let end_hdr = pos.checked_add(8)?;
+    if end_hdr > buf.len() {
+        return None;
+    }
+    let size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+    let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+    let next_pos = if size == 0 {
+        buf.len()
+    } else {
+        if size < 8 {
+            return None;
+        }
+        pos.checked_add(size)?
+    };
+    if next_pos > buf.len() {
+        return None;
+    }
+    Some((kind, &buf[end_hdr..next_pos], next_pos))
 }
 
 fn decode_standard_image(path: &Path) -> Result<DynamicImage, String> {
@@ -943,5 +1058,41 @@ mod tests {
         let (p2, _f2) = create_exclusive_temp_file(tmp.path(), ".prr_test").unwrap();
         assert_ne!(p1, p2);
         assert!(p1.exists() && p2.exists());
+    }
+
+    #[test]
+    fn heif_container_transform_detection_avoids_double_rotation() {
+        fn wrap_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(len as usize);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        let make_heic = |prop: Vec<u8>| -> Vec<u8> {
+            let ipco = wrap_box(b"ipco", &prop);
+            let iprp = wrap_box(b"iprp", &ipco);
+            let mut meta_body = vec![0u8; 4];
+            meta_body.extend_from_slice(&iprp);
+            let meta = wrap_box(b"meta", &meta_body);
+            let ftyp = wrap_box(b"ftyp", b"heic\0\0\0\0heic");
+            let mut file = ftyp;
+            file.extend_from_slice(&meta);
+            file
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rotated = tmp.path().join("rot.heic");
+        fs::write(&rotated, make_heic(wrap_box(b"irot", &[3]))).unwrap();
+        assert!(heif_has_container_transform(&rotated));
+
+        let zero_rot = tmp.path().join("zero.heic");
+        fs::write(&zero_rot, make_heic(wrap_box(b"irot", &[0]))).unwrap();
+        assert!(!heif_has_container_transform(&zero_rot));
+
+        let mirrored = tmp.path().join("mir.heic");
+        fs::write(&mirrored, make_heic(wrap_box(b"imir", &[1]))).unwrap();
+        assert!(heif_has_container_transform(&mirrored));
     }
 }
